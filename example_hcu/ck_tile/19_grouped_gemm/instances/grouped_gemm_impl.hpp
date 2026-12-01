@@ -1035,7 +1035,8 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
                                                  : GemmConfig::CShuffleWarpGemmMInterleave,
                                               GemmConfig::CShuffleWarpGemmNInterleave == 0
                                                   ? 1
-                                                  : GemmConfig::CShuffleWarpGemmNInterleave>>;
+                                                  : GemmConfig::CShuffleWarpGemmNInterleave,
+                                             GemmConfig::InplaceAdd>>;
 #endif
         using GemmEpilogue = std::conditional_t<
             ck_tile::is_grouped_gemm_wasp_pipeline<GemmPipeline>::value,
@@ -1046,7 +1047,8 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
                                        GemmPipeline,
                                        GemmEpilogue,
                                        MFilter,
-                                       MFilterAlign>;
+                                       MFilterAlign,
+                                       GemmConfig::InplaceAdd>;
         using Kernel = std::conditional_t<
             UniqueKernelTag == 0,
             KernelBase,

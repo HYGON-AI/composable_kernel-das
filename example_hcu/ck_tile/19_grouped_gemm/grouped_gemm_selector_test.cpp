@@ -611,6 +611,43 @@ int run_table_tests()
     return failures;
 }
 
+int run_accumulate_tests()
+{
+    int failures = 0;
+    for(const auto arch : {GroupedGemmArch::gfx936, GroupedGemmArch::gfx938,
+                           GroupedGemmArch::gfx946})
+    {
+        auto problem = make_problem(arch, GroupedGemmDataType::bf16,
+                                    GroupedGemmLayout::tn, 4, 2048, 4096, 65536);
+        problem.fp32_transposed_accumulate = true;
+        problem.may_have_empty_groups = true;
+        if(select_grouped_gemm_candidate(problem).instance_id !=
+           GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate)
+            ++failures;
+        // A small capacity is not a reason to select a two-stage-only pipeline.
+        problem.k.extent = 1;
+        if(!select_grouped_gemm_candidate(problem).supported())
+            ++failures;
+        problem.data_type = GroupedGemmDataType::fp16;
+        if(select_grouped_gemm_candidate(problem).supported())
+            ++failures;
+        problem.data_type = GroupedGemmDataType::bf16;
+        problem.layout = GroupedGemmLayout::nn;
+        if(select_grouped_gemm_candidate(problem).supported())
+            ++failures;
+        problem.layout = GroupedGemmLayout::tn;
+        problem.n.extent = 127;
+        if(select_grouped_gemm_candidate(problem).supported())
+            ++failures;
+        problem.n.extent = 128;
+        problem.k = GroupedGemmDimensionSummary::Common(64);
+        if(select_grouped_gemm_candidate(problem).supported())
+            ++failures;
+    }
+    std::cout << "SELECTOR_ACCUMULATE_" << (failures == 0 ? "PASS" : "FAIL") << '\n';
+    return failures;
+}
+
 int compare_golden(const std::string& golden_path, const std::string& diff_path)
 {
     std::ifstream input(golden_path);
@@ -694,7 +731,7 @@ int main(int argc, char* argv[])
 {
     try
     {
-        int failures = run_table_tests();
+        int failures = run_table_tests() + run_accumulate_tests();
         std::string golden_path;
         std::string diff_path;
         for(int i = 1; i < argc; ++i)

@@ -120,7 +120,13 @@ int main()
     constexpr std::uint32_t all_layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
-    constexpr std::array<CandidateExpected, 20> expected{{
+    constexpr std::array<CandidateExpected, 21> expected{{
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_GFX936_V3_V1,
+         all_arch,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_FP32_TRANSPOSED_ACCUMULATE_V1},
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BW_FAMILY_SELECTED_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_BW_V1,
          CK_TILE_HCU_GROUPED_GEMM_ARCHITECTURE_MASK_GFX936_V1,
@@ -445,6 +451,24 @@ int main()
     passed &= ck_tile_hcu_grouped_gemm_select_device_args_v1(
                   &invalid, &invalid_selection) ==
               CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_BAD_STRUCT_SIZE_V1;
+
+    auto accumulate = make_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1,
+                                   CK_TILE_HCU_GROUPED_GEMM_LAYOUT_TN_V1,
+                                   4, 2048, 4096, 65536);
+    accumulate.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_FP32_TRANSPOSED_ACCUMULATE_V1;
+    passed &= expect_selection(
+        accumulate,
+        CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
+        "fp32_transposed_accumulate");
+    accumulate.data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1;
+    passed &= ck_tile_hcu_grouped_gemm_select_device_args_v1(
+                  &accumulate, &invalid_selection) ==
+              CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
+    accumulate.data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1;
+    accumulate.n.extent = 4095;
+    passed &= ck_tile_hcu_grouped_gemm_select_device_args_v1(
+                  &accumulate, &invalid_selection) ==
+              CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
 
     auto run_problem = make_problem(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1,
                                     CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1,

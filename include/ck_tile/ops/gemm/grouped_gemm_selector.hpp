@@ -71,6 +71,7 @@ struct GroupedGemmProblem
     GroupedGemmDimensionSummary k  = {};
     bool may_have_empty_groups     = false;
     bool group_lengths_are_ragged  = false;
+    bool fp32_transposed_accumulate = false;
 };
 
 // Policy is an explicit input so selection is deterministic and testable.
@@ -144,6 +145,7 @@ enum class GroupedGemmInstanceId
     // instances).
     v7_bf16_nn                                     = 5000,
     v8_bf16_tn                                     = 5001,
+    bf16_tn_fp32_transposed_accumulate              = 6000,
 };
 
 enum class GroupedGemmCandidateFamily
@@ -162,7 +164,7 @@ struct GroupedGemmCandidateIdentity
     GroupedGemmCandidateFamily family;
 };
 
-inline constexpr std::array<GroupedGemmCandidateIdentity, 20>
+inline constexpr std::array<GroupedGemmCandidateIdentity, 21>
     grouped_gemm_candidate_registry{{
         {GroupedGemmInstanceId::bw_family_selected,
          "bw_family.selected",
@@ -229,6 +231,9 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 20>
         {GroupedGemmInstanceId::v8_bf16_tn,
          "v8.tn_ab.uniform_d2l.256x256x16",
          GroupedGemmCandidateFamily::v7},
+        {GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate,
+         "v3.128x128x64.bf16_tn.fp32_transposed_accumulate",
+         GroupedGemmCandidateFamily::gfx936_v3},
     }};
 
 constexpr const GroupedGemmCandidateIdentity*
@@ -313,6 +318,20 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
 {
     if(!is_valid_grouped_gemm_problem(problem))
     {
+        return {};
+    }
+
+    if(problem.fp32_transposed_accumulate)
+    {
+        // Capacity is not an actual per-group K. The single-LDS V3 pipeline
+        // handles short/tail reductions, and the kernel skips empty groups.
+        if(problem.data_type == GroupedGemmDataType::bf16 &&
+           problem.layout == GroupedGemmLayout::tn &&
+           problem.m.kind == GroupedGemmDimensionKind::common &&
+           problem.k.kind == GroupedGemmDimensionKind::device_lengths_with_capacity &&
+           problem.m.extent % 2 == 0 && problem.n.extent % 2 == 0)
+            return {GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate,
+                    GroupedGemmSelectionReason::gfx936_v3};
         return {};
     }
 

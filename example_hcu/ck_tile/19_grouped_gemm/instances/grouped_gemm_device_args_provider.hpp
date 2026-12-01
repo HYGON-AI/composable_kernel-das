@@ -157,6 +157,8 @@ int launch_registry_candidate(ck_tile::GroupedGemmInstanceId instance_id,
     case ck_tile::GroupedGemmInstanceId::bw_family_bf16_nn_fast_vmem3:
     case ck_tile::GroupedGemmInstanceId::bw_family_blas_transposed:
     case ck_tile::GroupedGemmInstanceId::bw_family_logical_k_tail:
+    // The FP32 beta=1 entry has its own output type and provider.
+    case ck_tile::GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate:
     // The v7 instances (5000/5001) are not registry candidates: they are
     // dispatched by grouped_gemm_device_args.cpp straight to their device-args
     // entries (see dispatch_registry_candidate), so reaching this switch with
@@ -276,6 +278,7 @@ int launch_registry_candidate(ck_tile::GroupedGemmInstanceId instance_id,
                     layout, device_args, group_count, num_cu, stream);
         }
         break;
+    default: break;
     }
     return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
 }
