@@ -40,6 +40,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_registry_fp16_tn_common_k_device_args(
     std::int64_t, void*, int, std::uint32_t, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_device_args(
     std::uint32_t, std::uint32_t, void*, int, std::uint32_t, hipStream_t);
+extern "C" int ck_tile_hcu_grouped_gemm_bf16_tn_fp32_transposed_accumulate_device_args(
+    void*, int, std::uint32_t, hipStream_t);
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_GFX936_PROMOTED)
 extern "C" int
@@ -133,12 +135,15 @@ static_assert(static_cast<std::uint32_t>(InstanceId::v7_bf16_nn) ==
               CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_V1);
 static_assert(static_cast<std::uint32_t>(InstanceId::v8_bf16_tn) ==
               CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1);
+static_assert(static_cast<std::uint32_t>(InstanceId::bf16_tn_fp32_transposed_accumulate) ==
+              CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1);
 static_assert(static_cast<std::int32_t>(ck_tile::GroupedGemmCandidateFamily::v7) ==
               CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1);
 
 constexpr std::uint32_t KnownProblemFlags =
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1 |
-    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1 |
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_FP32_TRANSPOSED_ACCUMULATE_V1;
 constexpr std::uint32_t KnownPolicyFlags =
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_BW_FAMILY_V1 |
     CK_TILE_HCU_GROUPED_GEMM_POLICY_DISABLE_GFX936_V3_V1 |
@@ -261,6 +266,9 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
         return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
 
     problem.group_count = source->group_count;
+    problem.fp32_transposed_accumulate =
+        (source->problem_flags &
+         CK_TILE_HCU_GROUPED_GEMM_PROBLEM_FP32_TRANSPOSED_ACCUMULATE_V1) != 0;
     problem.may_have_empty_groups =
         (source->problem_flags &
          CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1) != 0;
@@ -402,6 +410,9 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     switch(instance_id)
     {
     case ck_tile::GroupedGemmInstanceId::none: break;
+    case ck_tile::GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate:
+        return ck_tile_hcu_grouped_gemm_bf16_tn_fp32_transposed_accumulate_device_args(
+            device_args, groups, launch.num_cu, stream);
     case ck_tile::GroupedGemmInstanceId::bw_family_selected:
         if(dtype == ck_tile::GroupedGemmDataType::fp16)
         {
@@ -508,6 +519,7 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
                 launch.num_cu,
                 stream);
         break;
+    default: break;
     }
     return CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
 }
@@ -525,6 +537,12 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
     switch(id)
     {
     case ck_tile::GroupedGemmInstanceId::none: break;
+    case ck_tile::GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate:
+        data_type_mask = DTypeBf16;
+        layout_mask    = LayoutTn;
+        contract_flags =
+            CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_FP32_TRANSPOSED_ACCUMULATE_V1;
+        break;
     case ck_tile::GroupedGemmInstanceId::bw_family_selected:
         architecture_mask = ArchGfx936;
         layout_mask        = LayoutNt | LayoutNn;
@@ -597,6 +615,7 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
         data_type_mask     = DTypeBf16;
         layout_mask        = LayoutTn;
         break;
+    default: break;
     }
 }
 

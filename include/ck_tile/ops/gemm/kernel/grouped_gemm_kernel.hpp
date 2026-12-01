@@ -191,7 +191,8 @@ template <typename TilePartitioner_,
           typename GemmPipeline_,
           typename EpiloguePipeline_,
           GroupedGemmMFilter MFilter_ = GroupedGemmMFilter::All,
-          index_t MFilterAlign_       = 0>
+          index_t MFilterAlign_       = 0,
+          bool InplaceAdd_           = false>
 struct GroupedGemmKernel
 {
     /// @brief Inject the UniversalGemmKernel base class to support execution of all necessary
@@ -232,7 +233,8 @@ struct GroupedGemmKernel
                                      GemmPipeline,
                                      EpiloguePipeline,
                                      MFilter_,
-                                     MFilterAlign_>;
+                                     MFilterAlign_,
+                                     InplaceAdd_>;
 
     static constexpr index_t kBlockSize       = GemmPipeline::BlockSize;
     static constexpr bool UsePersistentKernel = GemmPipeline::UsePersistentKernel;
@@ -1300,6 +1302,13 @@ struct GroupedGemmKernel
         for(index_t group_id = 0; group_id < group_count; ++group_id)
         {
             const auto& kargs      = gemm_desc_ptr[group_id].group_karg;
+            if constexpr(InplaceAdd_)
+            {
+                // beta=1 leaves an empty reduction unchanged. Inspect the actual
+                // device-side K, not the host-visible backing capacity.
+                if(kargs.K == 0)
+                    continue;
+            }
             const auto& k_batch    = kargs.k_batch;
             const auto block_start = cum_grid_size;
             cum_grid_size += TilePartitioner::GridSize(kargs.M, kargs.N) * k_batch;

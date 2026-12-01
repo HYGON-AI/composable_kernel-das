@@ -1,6 +1,7 @@
 # CK-owned HIP provider source manifest. Paths are relative to this directory.
 providers/grouped_gemm_registry_fp16.cu
 providers/grouped_gemm_registry_bf16.cu
+providers/grouped_gemm_bf16_tn_fp32_transposed_accumulate.cu
 providers/grouped_gemm_bw_fp16.cu
 providers/grouped_gemm_bw_bf16.cu
 providers/grouped_gemm_bw_bf16_nn_fixed.cu

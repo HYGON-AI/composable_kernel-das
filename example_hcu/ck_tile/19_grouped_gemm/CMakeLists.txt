@@ -617,6 +617,15 @@ add_test(NAME tile_example_grouped_gemm_device_args_smoke
 set_tests_properties(tile_example_grouped_gemm_device_args_smoke
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;correctness;smoke")
 
+add_executable(tile_example_grouped_gemm_fp32_accumulate_test EXCLUDE_FROM_ALL
+    grouped_gemm_fp32_accumulate_test.cpp)
+target_link_libraries(tile_example_grouped_gemm_fp32_accumulate_test
+    PRIVATE ck_tile_hcu_grouped_gemm)
+add_test(NAME tile_example_grouped_gemm_fp32_accumulate_test
+    COMMAND $<TARGET_FILE:tile_example_grouped_gemm_fp32_accumulate_test>)
+set_tests_properties(tile_example_grouped_gemm_fp32_accumulate_test
+    PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;correctness")
+
 # 可参数化的生产调用示例：复用 Primus 使用的 versioned device-args ABI，
 # 运行时只选择 CK 已经预编译的 stable InstanceId。BLAS 通过 dlopen 加载，
 # 可指定 hipBLASLt 安装根目录或单个 ELF，不把某个 BLAS 安装路径写死进 CK。

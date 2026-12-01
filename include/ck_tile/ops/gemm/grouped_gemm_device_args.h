@@ -67,7 +67,8 @@ typedef enum ck_tile_hcu_grouped_gemm_instance_id_v1
     // v7: the uniform Direct-to-LDS NN / TN kernels driven through the
     // device-args ABI.
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_V1 = 5000,
-    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1 = 5001
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1 = 5001,
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1 = 6000
 } ck_tile_hcu_grouped_gemm_instance_id_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_candidate_family_v1
@@ -101,7 +102,10 @@ typedef enum ck_tile_hcu_grouped_gemm_layout_mask_v1
 
 typedef enum ck_tile_hcu_grouped_gemm_candidate_contract_flags_v1
 {
-    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_C_TRANSPOSED_VIEW_V1 = 1u << 0
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_C_TRANSPOSED_VIEW_V1 = 1u << 0,
+    // Unlike C_TRANSPOSED_VIEW, C is row-major [N, M] FP32 here. Build device
+    // descriptors for B^T*A: swap A/B and M/N, use stride_E=M and k_batch=1.
+    CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_FP32_TRANSPOSED_ACCUMULATE_V1 = 1u << 1
 } ck_tile_hcu_grouped_gemm_candidate_contract_flags_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_dimension_kind_v1
@@ -115,7 +119,13 @@ typedef enum ck_tile_hcu_grouped_gemm_problem_flags_v1
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1 = 1u << 0,
     // Set only when the caller knows that host-visible per-group logical lengths differ.
     // A DEVICE_LENGTHS_WITH_CAPACITY dimension may still describe homogeneous groups.
-    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1  = 1u << 1
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1  = 1u << 1,
+    // BF16 TN, common M/N (even), device-resident variable K, static persistent
+    // schedule: FP32 out[N,M] += (A^T*B)^T. This is beta=1 only. No host copy
+    // of lengths is needed; K=0 preserves out. The device descriptors obey the
+    // FP32_TRANSPOSED_ACCUMULATE candidate contract above, not C_TRANSPOSED_VIEW.
+    // Flags=0 retains the legacy input/output dtype and overwrite semantics.
+    CK_TILE_HCU_GROUPED_GEMM_PROBLEM_FP32_TRANSPOSED_ACCUMULATE_V1 = 1u << 2
 } ck_tile_hcu_grouped_gemm_problem_flags_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_selection_reason_v1

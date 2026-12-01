@@ -65,7 +65,8 @@ template <typename ADataType_,
           index_t WarpGemmMRepeat_ = MPerXdl_ / 16,
           index_t WarpGemmNRepeat_ = NPerXdl_ / 16,
           index_t WarpGemmMInterleave_ = 1,
-          index_t WarpGemmNInterleave_ = 1>
+          index_t WarpGemmNInterleave_ = 1,
+          bool InplaceAdd_ = false>
 struct CShuffleEpilogueProblem
 {
     using ADataType                                        = remove_cvref_t<ADataType_>;
@@ -95,6 +96,12 @@ struct CShuffleEpilogueProblem
     static constexpr index_t WarpGemmNInterleave           = WarpGemmNInterleave_;
     static constexpr index_t kNumWaveGroups                = kNumWaveGroups_;
     static constexpr index_t NumDTensor                    = DsDataType::size();
+    static constexpr bool InplaceAdd                       = InplaceAdd_;
+
+    static_assert(!InplaceAdd ||
+                      (std::is_same_v<ODataType, float> &&
+                       MemoryOperation == memory_operation_enum::set),
+                  "In-place accumulation requires FP32 output and a unique tile owner");
 
     static_assert(NumDTensor == DsLayout::size(),
                   "The size of DsDataType and DsLayout should be the same");
@@ -536,7 +543,23 @@ struct CShuffleEpilogue
     {
         if constexpr(MemoryOperation == memory_operation_enum::set)
         {
-            store_tile(out_dram_window, c_out_tensor);
+            if constexpr(Problem::InplaceAdd)
+            {
+                // Read with the same distribution used for the final shuffled store.
+                // Each output tile has one owner (no SplitK or atomic update).
+                auto old_c_window =
+                    make_tile_window(out_dram_window, c_out_tensor.get_tile_distribution());
+                auto result = load_tile(old_c_window);
+                tile_elementwise_inout(
+                    [](auto& old_c, const auto& new_c) { old_c += new_c; },
+                    result,
+                    c_out_tensor);
+                store_tile(out_dram_window, result);
+            }
+            else
+            {
+                store_tile(out_dram_window, c_out_tensor);
+            }
         }
         else
         {

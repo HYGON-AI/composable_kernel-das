@@ -171,6 +171,7 @@ struct GemmConfigBase
     static constexpr bool SupportsFastRowMajorB     = false;
     static constexpr bool SupportsFastColumnMajorA  = false;
     static constexpr bool SupportsSplitKOutputAtomic = false;
+    static constexpr bool InplaceAdd                = false;
     static constexpr bool TiledMMAPermuteN           = false;
     // Zero keeps CShuffle's legacy default: repeat = warp tile / 16, interleave = 1.
     static constexpr ck_tile::index_t CShuffleWarpGemmMRepeat     = 0;
