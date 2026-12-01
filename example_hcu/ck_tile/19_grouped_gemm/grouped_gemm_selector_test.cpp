@@ -617,32 +617,46 @@ int run_accumulate_tests()
     for(const auto arch : {GroupedGemmArch::gfx936, GroupedGemmArch::gfx938,
                            GroupedGemmArch::gfx946})
     {
-        auto problem = make_problem(arch, GroupedGemmDataType::bf16,
-                                    GroupedGemmLayout::tn, 4, 2048, 4096, 65536);
-        problem.fp32_transposed_accumulate = true;
-        problem.may_have_empty_groups = true;
-        if(select_grouped_gemm_candidate(problem).instance_id !=
-           GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate)
-            ++failures;
-        // A small capacity is not a reason to select a two-stage-only pipeline.
-        problem.k.extent = 1;
-        if(!select_grouped_gemm_candidate(problem).supported())
-            ++failures;
-        problem.data_type = GroupedGemmDataType::fp16;
-        if(select_grouped_gemm_candidate(problem).supported())
-            ++failures;
-        problem.data_type = GroupedGemmDataType::bf16;
-        problem.layout = GroupedGemmLayout::nn;
-        if(select_grouped_gemm_candidate(problem).supported())
-            ++failures;
-        problem.layout = GroupedGemmLayout::tn;
-        problem.n.extent = 127;
-        if(select_grouped_gemm_candidate(problem).supported())
-            ++failures;
-        problem.n.extent = 128;
-        problem.k = GroupedGemmDimensionSummary::Common(64);
-        if(select_grouped_gemm_candidate(problem).supported())
-            ++failures;
+        for(const auto dtype : {GroupedGemmDataType::bf16, GroupedGemmDataType::fp16})
+        {
+            auto problem = make_problem(arch, dtype, GroupedGemmLayout::tn,
+                                        4, 2048, 4096, 65536);
+            const auto expected = dtype == GroupedGemmDataType::bf16
+                ? GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate
+                : GroupedGemmInstanceId::fp16_tn_fp32_transposed_accumulate;
+            problem.fp32_transposed_accumulate = true;
+            problem.may_have_empty_groups = true;
+            problem.group_lengths_are_ragged = true;
+            if(select_grouped_gemm_candidate(problem).instance_id != expected)
+                ++failures;
+            // A small capacity is not a reason to select a two-stage-only pipeline.
+            problem.k.extent = 1;
+            if(select_grouped_gemm_candidate(problem).instance_id != expected)
+                ++failures;
+            problem.data_type = GroupedGemmDataType::unsupported;
+            if(select_grouped_gemm_candidate(problem).supported())
+                ++failures;
+            problem.data_type = dtype;
+            problem.layout = GroupedGemmLayout::nn;
+            if(select_grouped_gemm_candidate(problem).supported())
+                ++failures;
+            problem.layout = GroupedGemmLayout::tn;
+            problem.m.extent = 127;
+            if(select_grouped_gemm_candidate(problem).supported())
+                ++failures;
+            problem.m.extent = 128;
+            problem.n.extent = 127;
+            if(select_grouped_gemm_candidate(problem).supported())
+                ++failures;
+            problem.n.extent = 128;
+            problem.m = GroupedGemmDimensionSummary::DeviceLengthsWithCapacity(128);
+            if(select_grouped_gemm_candidate(problem).supported())
+                ++failures;
+            problem.m = GroupedGemmDimensionSummary::Common(128);
+            problem.k = GroupedGemmDimensionSummary::Common(64);
+            if(select_grouped_gemm_candidate(problem).supported())
+                ++failures;
+        }
     }
     std::cout << "SELECTOR_ACCUMULATE_" << (failures == 0 ? "PASS" : "FAIL") << '\n';
     return failures;

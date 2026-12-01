@@ -42,6 +42,8 @@ extern "C" int ck_tile_hcu_grouped_gemm_registry_bf16_device_args(
     std::uint32_t, std::uint32_t, void*, int, std::uint32_t, hipStream_t);
 extern "C" int ck_tile_hcu_grouped_gemm_bf16_tn_fp32_transposed_accumulate_device_args(
     void*, int, std::uint32_t, hipStream_t);
+extern "C" int ck_tile_hcu_grouped_gemm_fp16_tn_fp32_transposed_accumulate_device_args(
+    void*, int, std::uint32_t, hipStream_t);
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_GFX936_PROMOTED)
 extern "C" int
@@ -137,6 +139,8 @@ static_assert(static_cast<std::uint32_t>(InstanceId::v8_bf16_tn) ==
               CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1);
 static_assert(static_cast<std::uint32_t>(InstanceId::bf16_tn_fp32_transposed_accumulate) ==
               CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1);
+static_assert(static_cast<std::uint32_t>(InstanceId::fp16_tn_fp32_transposed_accumulate) ==
+              CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_TN_FP32_TRANSPOSED_ACCUMULATE_V1);
 static_assert(static_cast<std::int32_t>(ck_tile::GroupedGemmCandidateFamily::v7) ==
               CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_V7_V1);
 
@@ -413,6 +417,9 @@ int dispatch_registry_candidate(const ck_tile::GroupedGemmProblem& problem,
     case ck_tile::GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate:
         return ck_tile_hcu_grouped_gemm_bf16_tn_fp32_transposed_accumulate_device_args(
             device_args, groups, launch.num_cu, stream);
+    case ck_tile::GroupedGemmInstanceId::fp16_tn_fp32_transposed_accumulate:
+        return ck_tile_hcu_grouped_gemm_fp16_tn_fp32_transposed_accumulate_device_args(
+            device_args, groups, launch.num_cu, stream);
     case ck_tile::GroupedGemmInstanceId::bw_family_selected:
         if(dtype == ck_tile::GroupedGemmDataType::fp16)
         {
@@ -538,7 +545,10 @@ void candidate_masks(ck_tile::GroupedGemmInstanceId id,
     {
     case ck_tile::GroupedGemmInstanceId::none: break;
     case ck_tile::GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate:
-        data_type_mask = DTypeBf16;
+    case ck_tile::GroupedGemmInstanceId::fp16_tn_fp32_transposed_accumulate:
+        data_type_mask = id == ck_tile::GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate
+                             ? DTypeBf16
+                             : DTypeFp16;
         layout_mask    = LayoutTn;
         contract_flags =
             CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_FP32_TRANSPOSED_ACCUMULATE_V1;

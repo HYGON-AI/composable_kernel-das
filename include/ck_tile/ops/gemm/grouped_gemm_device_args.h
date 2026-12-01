@@ -68,7 +68,8 @@ typedef enum ck_tile_hcu_grouped_gemm_instance_id_v1
     // device-args ABI.
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V7_BF16_NN_V1 = 5000,
     CK_TILE_HCU_GROUPED_GEMM_INSTANCE_V8_BF16_TN_V1 = 5001,
-    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1 = 6000
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1 = 6000,
+    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_TN_FP32_TRANSPOSED_ACCUMULATE_V1 = 6001
 } ck_tile_hcu_grouped_gemm_instance_id_v1;
 
 typedef enum ck_tile_hcu_grouped_gemm_candidate_family_v1
@@ -120,7 +121,7 @@ typedef enum ck_tile_hcu_grouped_gemm_problem_flags_v1
     // Set only when the caller knows that host-visible per-group logical lengths differ.
     // A DEVICE_LENGTHS_WITH_CAPACITY dimension may still describe homogeneous groups.
     CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1  = 1u << 1,
-    // BF16 TN, common M/N (even), device-resident variable K, static persistent
+    // BF16/FP16 TN, common M/N (even), device-resident variable K, static persistent
     // schedule: FP32 out[N,M] += (A^T*B)^T. This is beta=1 only. No host copy
     // of lengths is needed; K=0 preserves out. The device descriptors obey the
     // FP32_TRANSPOSED_ACCUMULATE candidate contract above, not C_TRANSPOSED_VIEW.

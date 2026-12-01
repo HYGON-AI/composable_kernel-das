@@ -120,11 +120,17 @@ int main()
     constexpr std::uint32_t all_layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NT_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_NN_V1 |
                                          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1;
-    constexpr std::array<CandidateExpected, 21> expected{{
+    constexpr std::array<CandidateExpected, 22> expected{{
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_GFX936_V3_V1,
          all_arch,
          CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_BF16_V1,
+         CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_FP32_TRANSPOSED_ACCUMULATE_V1},
+        {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_FAMILY_GFX936_V3_V1,
+         all_arch,
+         CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_MASK_FP16_V1,
          CK_TILE_HCU_GROUPED_GEMM_LAYOUT_MASK_TN_V1,
          CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_FP32_TRANSPOSED_ACCUMULATE_V1},
         {CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BW_FAMILY_SELECTED_V1,
@@ -461,6 +467,11 @@ int main()
         CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
         "fp32_transposed_accumulate");
     accumulate.data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1;
+    passed &= expect_selection(
+        accumulate,
+        CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
+        "fp16_fp32_transposed_accumulate");
+    accumulate.data_type = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_INVALID_V1;
     passed &= ck_tile_hcu_grouped_gemm_select_device_args_v1(
                   &accumulate, &invalid_selection) ==
               CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_UNSUPPORTED_V1;
