@@ -9,6 +9,7 @@
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
+#include <type_traits>
 #include <vector>
 
 #include "ck_tile/core.hpp"
@@ -29,22 +30,23 @@ CK_TILE_HOST_DEVICE float input_value(int k, int feature, bool a, bool large)
 CK_TILE_HOST_DEVICE float old_value(std::size_t i)
 { return static_cast<float>(static_cast<int>(i % 13) - 6) / 8.0f; }
 
-__global__ void initialize_inputs(ck_tile::bf16_t* a,
-                                  ck_tile::bf16_t* b,
-                                  float* c,
-                                  int m,
-                                  int n,
-                                  int capacity,
-                                  std::size_t c_size,
-                                  bool large)
+template <typename T>
+__global__ void initialize_inputs(T* a,
+                                 T* b,
+                                 float* c,
+                                 int m,
+                                 int n,
+                                 int capacity,
+                                 std::size_t c_size,
+                                 bool large)
 {
     const std::size_t start = blockIdx.x * blockDim.x + threadIdx.x;
     const std::size_t step  = gridDim.x * blockDim.x;
     for(std::size_t i = start; i < static_cast<std::size_t>(capacity) * m; i += step)
-        a[i] = ck_tile::type_convert<ck_tile::bf16_t>(
+        a[i] = ck_tile::type_convert<T>(
             input_value(static_cast<int>(i / m), static_cast<int>(i % m), true, large));
     for(std::size_t i = start; i < static_cast<std::size_t>(capacity) * n; i += step)
-        b[i] = ck_tile::type_convert<ck_tile::bf16_t>(
+        b[i] = ck_tile::type_convert<T>(
             input_value(static_cast<int>(i / n), static_cast<int>(i % n), false, large));
     for(std::size_t i = start; i < c_size; i += step)
         c[i] = old_value(i);
@@ -52,9 +54,10 @@ __global__ void initialize_inputs(ck_tile::bf16_t* a,
 
 // This is the consumer-side descriptor construction contract. Lengths and
 // offsets stay on the device; no host readback is needed before CK launches.
+template <typename T>
 __global__ void build_accumulate_args(ck_tile::GemmTransKernelArg* args,
-                                      const ck_tile::bf16_t* a,
-                                      const ck_tile::bf16_t* b,
+                                      const T* a,
+                                      const T* b,
                                       float* c,
                                       const std::int64_t* lengths,
                                       const std::int64_t* offsets,
@@ -85,8 +88,16 @@ void require(bool condition, const char* message)
         throw std::runtime_error(message);
 }
 
+template <typename T>
 void run_case(int m, int n, const std::vector<std::int64_t>& lengths, bool large = false)
 {
+    static_assert(std::is_same_v<T, ck_tile::bf16_t> || std::is_same_v<T, ck_tile::half_t>);
+    constexpr bool is_bf16 = std::is_same_v<T, ck_tile::bf16_t>;
+    constexpr auto dtype  = is_bf16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1
+                                    : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1;
+    constexpr auto instance =
+        is_bf16 ? CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1
+                : CK_TILE_HCU_GROUPED_GEMM_INSTANCE_FP16_TN_FP32_TRANSPOSED_ACCUMULATE_V1;
     const int groups = static_cast<int>(lengths.size());
     std::vector<std::int64_t> offsets(groups + 1, 0);
     std::partial_sum(lengths.begin(), lengths.end(), offsets.begin() + 1);
@@ -95,8 +106,8 @@ void run_case(int m, int n, const std::vector<std::int64_t>& lengths, bool large
     const int stride_c          = m + (large ? 0 : 2);
     constexpr std::size_t guard = 16;
     const std::size_t c_size    = 2 * guard + static_cast<std::size_t>(groups) * n * stride_c;
-    ck_tile::DeviceMem a_mem(static_cast<std::size_t>(capacity) * m * sizeof(ck_tile::bf16_t));
-    ck_tile::DeviceMem b_mem(static_cast<std::size_t>(capacity) * n * sizeof(ck_tile::bf16_t));
+    ck_tile::DeviceMem a_mem(static_cast<std::size_t>(capacity) * m * sizeof(T));
+    ck_tile::DeviceMem b_mem(static_cast<std::size_t>(capacity) * n * sizeof(T));
     ck_tile::DeviceMem c_mem(c_size * sizeof(float));
     ck_tile::DeviceMem lengths_mem(groups * sizeof(std::int64_t));
     ck_tile::DeviceMem offsets_mem((groups + 1) * sizeof(std::int64_t));
@@ -106,8 +117,8 @@ void run_case(int m, int n, const std::vector<std::int64_t>& lengths, bool large
 
     hipStream_t stream;
     HIP_CHECK_ERROR(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
-    auto* a    = static_cast<ck_tile::bf16_t*>(a_mem.GetDeviceBuffer());
-    auto* b    = static_cast<ck_tile::bf16_t*>(b_mem.GetDeviceBuffer());
+    auto* a    = static_cast<T*>(a_mem.GetDeviceBuffer());
+    auto* b    = static_cast<T*>(b_mem.GetDeviceBuffer());
     auto* c    = static_cast<float*>(c_mem.GetDeviceBuffer());
     auto* args = static_cast<ck_tile::GemmTransKernelArg*>(args_mem.GetDeviceBuffer());
     initialize_inputs<<<64, 256, 0, stream>>>(a, b, c, m, n, capacity, c_size, large);
@@ -115,7 +126,7 @@ void run_case(int m, int n, const std::vector<std::int64_t>& lengths, bool large
     ck_tile_hcu_grouped_gemm_problem_v1 problem{};
     problem.struct_size   = sizeof(problem);
     problem.abi_version   = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
-    problem.data_type     = CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1;
+    problem.data_type     = dtype;
     problem.layout        = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_TN_V1;
     problem.group_count   = groups;
     problem.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_FP32_TRANSPOSED_ACCUMULATE_V1 |
@@ -128,8 +139,7 @@ void run_case(int m, int n, const std::vector<std::int64_t>& lengths, bool large
     selection.struct_size = sizeof(selection);
     selection.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
     require(ck_tile_hcu_grouped_gemm_select_device_args_v1(&problem, &selection) == 0 &&
-                selection.instance_id ==
-                    CK_TILE_HCU_GROUPED_GEMM_INSTANCE_BF16_TN_FP32_TRANSPOSED_ACCUMULATE_V1,
+                selection.instance_id == instance,
             "FP32 accumulate selection failed");
 
     ck_tile_hcu_grouped_gemm_launch_v1 launch{};
@@ -200,7 +210,8 @@ void run_case(int m, int n, const std::vector<std::int64_t>& lengths, bool large
             // The inputs have exact FP32 results; zero tolerance also rejects NaN.
             if(!(std::abs(actual[i] - expected) <= 0.0f))
             {
-                std::cerr << "m=" << m << " n=" << n << " repeats=" << repeats << " offset=" << i
+                std::cerr << "dtype=" << dtype << " m=" << m << " n=" << n
+                          << " repeats=" << repeats << " offset=" << i
                           << " actual=" << actual[i] << " expected=" << expected << '\n';
                 throw std::runtime_error("FP32 accumulate output/guard mismatch");
             }
@@ -209,7 +220,8 @@ void run_case(int m, int n, const std::vector<std::int64_t>& lengths, bool large
     HIP_CHECK_ERROR(hipGraphExecDestroy(executable));
     HIP_CHECK_ERROR(hipGraphDestroy(graph));
     HIP_CHECK_ERROR(hipStreamDestroy(stream));
-    std::cout << "FP32_ACCUMULATE_PASS m=" << m << " n=" << n << " capacity=" << capacity
+    std::cout << "FP32_ACCUMULATE_PASS dtype=" << dtype << " m=" << m << " n=" << n
+              << " capacity=" << capacity
               << " groups=" << groups << '\n';
 }
 
@@ -274,10 +286,14 @@ int main()
 {
     try
     {
-        run_case(2, 2, {1, 65});
-        run_case(130, 258, {0, 1, 15, 16, 63, 64, 65, 127, 128, 129, 257});
-        run_case(32, 64, {0, 0, 0, 0});
-        run_case(2048, 4096, {16384, 16384, 16384, 16384}, true);
+        run_case<ck_tile::bf16_t>(2, 2, {1, 65});
+        run_case<ck_tile::bf16_t>(130, 258, {0, 1, 15, 16, 63, 64, 65, 127, 128, 129, 257});
+        run_case<ck_tile::bf16_t>(32, 64, {0, 0, 0, 0});
+        run_case<ck_tile::bf16_t>(2048, 4096, {16384, 16384, 16384, 16384}, true);
+        run_case<ck_tile::half_t>(2, 2, {1, 65});
+        run_case<ck_tile::half_t>(130, 258, {0, 1, 15, 16, 63, 64, 65, 127, 128, 129, 257});
+        run_case<ck_tile::half_t>(32, 64, {0, 0, 0, 0});
+        run_case<ck_tile::half_t>(2048, 4096, {16384, 16384, 16384, 16384}, true);
         run_overwrite_case<ck_tile::bf16_t>(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1);
         run_overwrite_case<ck_tile::half_t>(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1);
         return 0;

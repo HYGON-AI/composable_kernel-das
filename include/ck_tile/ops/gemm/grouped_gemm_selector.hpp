@@ -146,6 +146,7 @@ enum class GroupedGemmInstanceId
     v7_bf16_nn                                     = 5000,
     v8_bf16_tn                                     = 5001,
     bf16_tn_fp32_transposed_accumulate              = 6000,
+    fp16_tn_fp32_transposed_accumulate              = 6001,
 };
 
 enum class GroupedGemmCandidateFamily
@@ -164,7 +165,7 @@ struct GroupedGemmCandidateIdentity
     GroupedGemmCandidateFamily family;
 };
 
-inline constexpr std::array<GroupedGemmCandidateIdentity, 21>
+inline constexpr std::array<GroupedGemmCandidateIdentity, 22>
     grouped_gemm_candidate_registry{{
         {GroupedGemmInstanceId::bw_family_selected,
          "bw_family.selected",
@@ -233,6 +234,9 @@ inline constexpr std::array<GroupedGemmCandidateIdentity, 21>
          GroupedGemmCandidateFamily::v7},
         {GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate,
          "v3.128x128x64.bf16_tn.fp32_transposed_accumulate",
+         GroupedGemmCandidateFamily::gfx936_v3},
+        {GroupedGemmInstanceId::fp16_tn_fp32_transposed_accumulate,
+         "v3.128x128x64.fp16_tn.fp32_transposed_accumulate",
          GroupedGemmCandidateFamily::gfx936_v3},
     }};
 
@@ -325,12 +329,13 @@ constexpr GroupedGemmSelection select_grouped_gemm_candidate(
     {
         // Capacity is not an actual per-group K. The single-LDS V3 pipeline
         // handles short/tail reductions, and the kernel skips empty groups.
-        if(problem.data_type == GroupedGemmDataType::bf16 &&
-           problem.layout == GroupedGemmLayout::tn &&
+        if(problem.layout == GroupedGemmLayout::tn &&
            problem.m.kind == GroupedGemmDimensionKind::common &&
            problem.k.kind == GroupedGemmDimensionKind::device_lengths_with_capacity &&
            problem.m.extent % 2 == 0 && problem.n.extent % 2 == 0)
-            return {GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate,
+            return {problem.data_type == GroupedGemmDataType::bf16
+                        ? GroupedGemmInstanceId::bf16_tn_fp32_transposed_accumulate
+                        : GroupedGemmInstanceId::fp16_tn_fp32_transposed_accumulate,
                     GroupedGemmSelectionReason::gfx936_v3};
         return {};
     }
