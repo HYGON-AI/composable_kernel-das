@@ -124,7 +124,7 @@ if(HCU_GROUPED_GEMM_GFX936_SELECTED_SOURCES)
 endif()
 add_grouped_gemm_fast_target(tile_example_grouped_gemm_fp16_baseline CK_TILE_GROUPED_GEMM_FAST_FP16 grouped_gemm_fp16.cpp CK_TILE_GROUPED_GEMM_FORCE_BASELINE)
 add_grouped_gemm_fast_target(tile_example_grouped_gemm_bf16_baseline CK_TILE_GROUPED_GEMM_FAST_BF16 grouped_gemm_bf16.cpp CK_TILE_GROUPED_GEMM_FORCE_BASELINE)
-# BW-family large aligned RC: retain only the selected V3
+# Large aligned RC: retain only the selected V3
 # 256x256x64/W16/GroupNum=8 reproduction targets. Groups 1/2/3/5/8 are
 # correct; groups 1/3/4/5/8 performance scales with the same selected config.
 # Removed probes: W8 K64 spilled and took 21.88-24.97 ms; 128x256 K64/K32

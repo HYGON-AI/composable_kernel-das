@@ -1,48 +1,29 @@
 # ck4inductor HCU 移植总结
 
-本文用于记录 `ck4inductor` 从 github CK 移植到 `composable_kernel_hcu` 的必要步骤、与 github CK 的差异点、以及已踩过的坑。本文不记录完整调试流水，后续补充 CK 实例时按这里的流程扩展即可。
+`ck4inductor` 将 CK 的模板参数、头文件和实例描述提供给 TorchInductor。本文记录 HCU 移植中的源码布局、验证方法和常见编译问题。文中的路径均相对于 CK 根目录，即 AITER 源码树中的 `3rdparty/composable_kernel/`。
 
 ## 目标与范围
 
-目标是让 HCU CK 通过 `pip install .` 提供 `ck4inductor` Python 包，使 PyTorch TorchInductor 能 import `ck4inductor`、发现 CK instance、生成 ROCm CK template，并进入 autotune/benchmark。
-
-当前首轮目标是可安装、可枚举、可被 PyTorch CK template 消费。不把当前候选当成 HCU 最优性能配置，`preselected` 暂时禁用，后续必须在 HCU 上重新 benchmark。
-
-当前模块：
-
-- `ck4inductor.universal_gemm`
-- `ck4inductor.batched_universal_gemm`
-- `ck4inductor.grouped_conv_fwd`
-- `ck4inductor.hcu_grouped_conv_fwd`
-- `ck4inductor.ck_tile_universal_gemm`
+安装 `rocm-composable-kernel` 后，Python 通过 `ck4inductor` 导入生成器。生成器负责枚举候选及其参数；TorchInductor 根据输入的 dtype、layout 和形状筛选候选，编译模板并选择实现。各模块的入口见 [Python 包目录](ck4inductor/)。
 
 ## 移植步骤
 
 ### 1. 新增 Python 包骨架
 
-在 `composable_kernel_hcu/python/ck4inductor/` 下建立包结构，新增：
+`python/ck4inductor/` 下包含生成器共用的文件：
 
 - `__init__.py`
 - `util.py`
 - `_template_parser.py`
 - 各算子子包的 `op.py`、`gen_instances.py`
 
-在 `composable_kernel_hcu/pyproject.toml` 中显式声明 setuptools package，分发名沿用 `rocm-composable-kernel`，Python import 名沿用 `ck4inductor`，避免 PyTorch 侧 import 路径变化。
+在 [pyproject.toml](../pyproject.toml) 中显式声明 setuptools package，分发名沿用 `rocm-composable-kernel`，Python import 名沿用 `ck4inductor`，避免 PyTorch 侧 import 路径变化。
 
 ### 2. 配置 package-data
 
 `pip install .` 后 PyTorch 是从 site-packages 中读取 `ck4inductor.include` 和 `ck4inductor.library`，不是直接读取源码树。因此需要把必要头文件和实例文件放进 package-data。
 
-当前 package-data 保留：
-
-- `ck4inductor.include`: `include/ck/**/*.h`、`include/ck/**/*.hpp`
-- `ck4inductor.library`:
-  - `library/src/tensor_operation_instance_hcu/gpu/gemm_universal/**/*.hpp`
-  - `library/src/tensor_operation_instance_hcu/gpu/gemm_universal_batched/**/*.hpp`
-  - `library/src/tensor_operation_instance_hcu/gpu/grouped_conv2d_fwd_gfx*/**/*.cpp`
-  - `library/src/tensor_operation_instance_hcu/gpu/grouped_conv2d_fwd_gfx*/**/*.hpp`
-  - `library/src/tensor_operation_instance/gpu/grouped_conv2d_fwd/**/*.cpp`
-  - `library/src/tensor_operation_instance/gpu/grouped_conv2d_fwd/**/*.hpp`
+`ck4inductor.include` 包含 `include/ck/` 和 `include/ck_tile/` 下的 `.h`、`.hpp`。`ck4inductor.library` 包含 `library/include/` 下的头文件，以及 GEMM、Batched GEMM、Multi-ABD GEMM 和 grouped convolution 的实例文件。各目录的扩展名匹配规则见 [package-data 配置](../pyproject.toml)。
 
 后续新增实例时，先确认实例文件是否能被 package-data 覆盖。若安装后 generator 枚举为空，优先查 package-data。
 
@@ -60,19 +41,9 @@
 
 ### 4. 移植 universal_gemm
 
-当前按 PyTorch 需求补的是 HCU instance 路径：
+[Universal GEMM 生成器](ck4inductor/universal_gemm/gen_instances.py) 扫描 `library/src/tensor_operation_instance_hcu/gpu/gemm_universal/` 下的 `DeviceGemm_Xdl_CShuffleV3` 和 `DeviceGemmMultiD_Xdl_CShuffle_V3`。`gen_ops_library()` 解析具体的数据类型，并展开实例中尚未固定的 scheduler 和 padding 参数。
 
-- 路径：`library/src/tensor_operation_instance_hcu/gpu/gemm_universal/`
-- 模板：`DeviceGemm_Xdl_CShuffleV3`
-- 当前种子实例：BF16，`Row/Col/Row`
-
-与早期计划中扫描标准 `tensor_operation_instance/gpu/gemm` 不同，最终 PyTorch 需求指向 `gemm_universal` 命名，因此 HCU 侧新增 HCU instance 目录，而不是复用标准 GEMM 目录。
-
-注意：
-
-- 当前 `gen_ops_preselected()` 返回空列表。
-- `CKGemmOperation` 不能是 frozen dataclass，因为 PyTorch CK template 渲染期间会修改 op 字段。
-- Python bool 字段需要规整成 C++ 字面量 `true/false`，否则生成 C++ 会出现 `False`。
+`gen_ops_preselected()` 在当前实现中直接返回 `gen_ops_library()` 的候选列表；针对具体形状的性能排序需要设备上的 benchmark。PyTorch 渲染模板时可以修改 `CKGemmOperation` 的字段，`__post_init__()` 将布尔字段转换为 C++ 字面量 `true` 或 `false`。
 
 ### 5. 移植 batched_universal_gemm
 
@@ -80,7 +51,7 @@
 
 - 路径：`library/src/tensor_operation_instance_hcu/gpu/gemm_universal_batched/`
 - 模板：`DeviceBatchedGemmMultiD_Xdl_CShuffle_V3`
-- 当前种子实例：BF16，`Row/Col/Row`
+- 当前实例覆盖 BF16，`Row/Col/Row`，包括带 D 张量的 Add epilogue。
 
 注意：
 
@@ -92,7 +63,7 @@
 
 标准 grouped conv 保留在：
 
-- 路径：`library/src/tensor_operation_instance/gpu/grouped_conv2d_fwd/`
+- 路径：`library/src/tensor_operation_instance_hcu/gpu/grouped_conv2d_fwd/`
 - 模板：`DeviceGroupedConvFwdMultipleD_Xdl_CShuffle`
 
 HCU grouped conv 另建模块：
@@ -114,7 +85,11 @@ HCU grouped conv 另建模块：
 
 `CompV3` 暂不进入稳定输出；后续如果 HCU 示例或 benchmark 确认可用，再加入 allowlist。
 
-### 8. 补 header-only 安装闭包
+### 8. CK Tile Grouped GEMM
+
+[Grouped GEMM 生成器](ck4inductor/ck_tile_grouped_gemm/gen_instances.py) 的 `ops()` 返回 FP16、BF16 与 NT、NN、TN 的六种组合。每个描述提供公开头文件、工作区查询符号 `ck_tile_hcu_grouped_gemm_workspace_size`、运行符号 `ck_tile_hcu_grouped_gemm_run` 和 CMake 目标 `ck_tile_hcu_grouped_gemm`。Torch 后端需要对应的 grouped lowering 和模板来调用这组接口。构建与接口约定见 [Grouped GEMM 示例](../example_hcu/ck_tile/19_grouped_gemm/README.md)。
+
+### 9. 补 header-only 安装闭包
 
 PyTorch CK template 编译的是 header-only package 路径。`pip install .` 不会执行 CK CMake，因此 CMake 生成或全局定义的内容要在 Python 包路径里补齐。
 
@@ -138,77 +113,34 @@ PyTorch CK template 编译的是 header-only package 路径。`pip install .` �
 
 原因是 CMake 构建会通过 `add_compile_definitions()` 定义这些宏，但 PyTorch JIT 编译 CK template 时不会自动获得它们。
 
-### 9. 验证安装与 generator
+### 10. 安装与验证
 
-本地验证：
+从 CK 根目录在同一个 Python 环境中执行以下命令。第二条命令打印实际导入的包和实例库路径，并检查生成器读取的 HCU 实例目录。
 
-```powershell
-python -m pip install -e composable_kernel_hcu
-python -m unittest composable_kernel_hcu.python.test.test_gen_instances -v
+```shell
+python -m pip install -e .
+python -c "from pathlib import Path; import ck4inductor; from ck4inductor.util import library_path; root = Path(library_path()); print(ck4inductor.__file__, root, sep='\n'); assert (root / 'src/tensor_operation_instance_hcu/gpu').is_dir()"
 ```
 
-预期：
+运行[仓库中的生成器测试](test/test_gen_instances.py)。第一条覆盖整个测试文件；第二条可以单独检查 Grouped GEMM 的六种组合、公开头文件、C ABI 名称和形状约束。这些检查在 CPU 上即可运行。
 
-- `ck4inductor` 可 import
-- `library_path()` 指向可读 library
-- generator 单测通过
-- 当前为 21 个 unittest 通过
-
-远端 nmz-1 验证：
-
-```powershell
-hcu-remote --profile nmz-1 script --file hygon_tmp\remote_ck4_hcu_validate.sh
+```shell
+python -m unittest discover -s python/test -p test_gen_instances.py -v
+python -m unittest discover -s python/test -p test_gen_instances.py -k TestCKTileGroupedGemmGenerator -v
 ```
 
-预期：
+在 CK 提交 `220afc2` 对应的工作树上，全套 31 项中有 29 项通过，Grouped GEMM 的 4 项均通过。其余两项的断言与当前实现存在以下差异：
 
-- 容器内 `/wksp/ai/composable_kernel` 执行 `pip install -e .`
-- 21 个 unittest 通过
-- 当前实例数量：
-  - `universal_gemm`: 1
-  - `batched_universal_gemm`: 1
-  - `hcu_grouped_conv_fwd`: 1050
+| 测试方法 | 断言与实测结果 |
+|---|---|
+| `test_preselected_gemm_is_disabled_until_hcu_benchmark` | 期望预选列表为空；生成器返回了与实例库相同的 67 个候选。 |
+| `test_gen_grouped_conv_instances` | 期望 `LoopScheduler::Default`；生成器返回 `ck::LoopScheduler::Default`。 |
 
-### 10. 验证 PyTorch TorchInductor e2e
+### 11. 核实 TorchInductor 是否使用 CK
 
-PyTorch 侧 CK 选择条件包括：
+在目标 PyTorch/HIP 环境中排查时，先确认 CK 后端已启用、架构在后端支持列表中，并核对实际输入的 dtype 和 stride。以 BF16 RCR 候选为例，A、C 为行主序，B 为列主序；逻辑形状相同的 B 张量可能因 stride 不同而被筛除。
 
-- `torch._inductor.config.max_autotune` 或 `max_autotune_gemm` 开启
-- `max_autotune_gemm_backends` 包含 `CK`
-- `torch.version.hip` 存在
-- device 是 cuda
-- dtype 是 fp16/bf16/fp32
-- 当前 GPU arch 命中 `torch._inductor.config.rocm.ck_supported_arch`
-- `try_import_ck_lib()` 能 import `ck4inductor`
-
-nmz-1 当前是 `gfx938`，PyTorch 默认 `ck_supported_arch` 不含 `gfx938`。验证时运行时 patch：
-
-```python
-from torch._inductor import config
-
-config.max_autotune = True
-config.max_autotune_gemm = True
-config.max_autotune_gemm_backends = "CK,ATEN"
-config.rocm.ck_supported_arch.append("gfx938")
-```
-
-正式 PyTorch 侧需要把 `gfx938` 加入 `torch._inductor.config.rocm.ck_supported_arch` 默认列表。
-
-当前 e2e 验证脚本：
-
-```powershell
-hcu-remote --profile nmz-1 script --gpu --file hygon_tmp\nmz_torchinductor_ck_rcr_e2e.sh
-```
-
-当前结果：
-
-- CK instance 能被 PyTorch 发现。
-- CK template 能生成 C++。
-- CK `.so` 能编译成功。
-- CK 参与 autotune。
-- 当前测试 shape 下 ATEN 更快，所以最终输出仍选择 `extern_kernels.mm/bmm`。
-
-这说明“发现 CK 实例并实际调用 benchmark”已经打通；后续要让最终图选择 CK，需要补更合适的 instance 或 benchmark 出更优 shape。
+编译日志中的 CK 候选及其计时表明它参与了 autotune。要确认某个形状最终使用的实现，查看生成代码中对 CK 或 ATen 的实际调用。上节的单测验证 Python 包与实例描述，GPU 上的模板编译、数值结果和性能需要在目标环境中分别验证。
 
 ## 与 github CK 的主要差异
 
@@ -216,16 +148,7 @@ hcu-remote --profile nmz-1 script --gpu --file hygon_tmp\nmz_torchinductor_ck_rc
 
 github CK 的 package-data 默认不够 HCU 使用，尤其缺 `.h`、HCU instance 路径、grouped conv sidecar 文件。HCU 版本必须显式加入 HCU 路径。
 
-github CK 常见路径：
-
-- `library/src/tensor_operation_instance/gpu/gemm_universal`
-- `library/src/tensor_operation_instance/gpu/gemm_universal_batched`
-
-HCU 当前路径：
-
-- `library/src/tensor_operation_instance_hcu/gpu/gemm_universal`
-- `library/src/tensor_operation_instance_hcu/gpu/gemm_universal_batched`
-- `library/src/tensor_operation_instance_hcu/gpu/grouped_conv2d_fwd_gfx*`
+`universal_gemm` 和 `batched_universal_gemm` 从 `library/src/tensor_operation_instance_hcu/gpu/` 中的对应目录解析实例。`hcu_grouped_conv_fwd` 在同一路径下按 `grouped_conv2d_fwd_gfx*` 区分架构。
 
 ### 模板体系差异
 
@@ -297,11 +220,11 @@ HCU header 里缺这个 struct 会直接编译失败。解决：补 `MultiplyMul
 
 ### 4. `ck/utility/data_type.hpp` include 顺序不能太早
 
-`data_type.hpp` 依赖 `ck::index_t`。如果在 `ck.hpp` 顶部 include，会先于 `index_t` 定义而报错。解决：在 `ck.hpp` 定义完 `index_t/long_index_t` 并关闭 `namespace ck` 后再 include。
+`data_type.hpp` 依赖 `ck::index_t`。当前 `ck.hpp` 先包含定义 `index_t` 和 `long_index_t` 的 `ck/utility/index_type.hpp`，再包含 `ck/utility/data_type.hpp`。调整头文件顺序时需保留这层依赖。
 
 ### 5. editable install 下 `resources.files()` 可能返回 `MultiplexedPath`
 
-远端加了 `ck4inductor/include`、`ck4inductor/library` symlink 后，`importlib.resources.files("ck4inductor.library")` 可能返回 `MultiplexedPath(...)`。直接 `str()` 会变成不可用路径。
+editable 安装下，`importlib.resources.files("ck4inductor.library")` 可能返回 `MultiplexedPath`。直接调用 `str()` 得到的文本可能无法作为文件系统路径使用。
 
 解决：`library_path()` 需要识别 `_paths`，选出包含 `src` 的真实 path；若失败再回退到 editable 源码树的 `library`。
 
@@ -321,37 +244,6 @@ op 字段如果保留 Python bool，生成 C++ 时可能出现：
 
 解决：在 `__post_init__()` 中把相关字段转成 `"true"` 或 `"false"` 字符串。
 
-### 8. 当前实例只覆盖 RCR
-
-当前 HCU GEMM 种子实例是：
-
-- A layout: `Row`
-- B layout: `Col`
-- C layout: `Row`
-- dtype: `BF16`
-
-如果测试输入 B 是 row-major，CK filter 会筛不到实例。e2e 验证要构造 RCR 输入，例如用转置后的 B，使 B stride 呈 col-major。
-
-### 9. `gfx938` 不在 PyTorch 默认 CK supported arch
-
-PyTorch 默认支持列表没有 Hygon `gfx938`，不 patch 时 `use_ck_template()` 直接返回 false。
-
-解决：
-
-- 验证脚本中运行时追加 `gfx938`
-- 正式 PyTorch 侧需要把 `gfx938` 加进 `torch._inductor.config.rocm.ck_supported_arch`
-
-### 10. e2e 通过不等于最终选择 CK
-
-TorchInductor 会 autotune 多个 backend。当前 CK 已成功编译并参与 benchmark，但测试 shape 下 ATEN 更快，所以最终代码仍是 `extern_kernels.mm/bmm`。这不是 CK 调用失败，而是正常性能选择结果。
-
-判断是否真正进入 CK 的证据应看日志中是否有：
-
-- `generated 1 ck instances after filter`
-- `rocm_ck_gemm_template_0`
-- 生成 `.cpp` 和 `.so`
-- `AUTOTUNE` 表中出现 `rocm_ck_gemm_template_0`
-
 ## 后续补充 CK 实例流程
 
 1. 先确认 PyTorch 需要的 layout/dtype/shape。
@@ -363,45 +255,5 @@ TorchInductor 会 autotune 多个 backend。当前 CK 已成功编译并参与 b
    - 解析 token 数量
    - dtype/layout/family/arch
    - generator 非空与 name 稳定
-7. 本地跑 unittest。
-8. nmz-1 跑 `remote_ck4_hcu_validate.sh`。
-9. 若是 GEMM/Batched GEMM，跑 TorchInductor e2e，确认 CK 进入 autotune。
-10. 只有在 HCU 上 benchmark 后，才把实例加入 preselected 或作为推荐候选。
-
-## 常用验证命令
-
-本地：
-
-```powershell
-python -m pip install -e composable_kernel_hcu
-python -m unittest composable_kernel_hcu.python.test.test_gen_instances -v
-```
-
-远端安装与 generator：
-
-```powershell
-hcu-remote --profile nmz-1 script --file hygon_tmp\remote_ck4_hcu_validate.sh
-```
-
-PyTorch CK 选择条件检查：
-
-```powershell
-hcu-remote --profile nmz-1 script --gpu --file hygon_tmp\nmz_torchinductor_ck_selection_probe.sh
-```
-
-TorchInductor RCR e2e：
-
-```powershell
-hcu-remote --profile nmz-1 script --gpu --file hygon_tmp\nmz_torchinductor_ck_rcr_e2e.sh
-```
-
-## 当前状态
-
-- `ck4inductor` package 可安装。
-- 本地和 nmz-1 generator 单测通过。
-- HCU universal GEMM / batched universal GEMM 当前各有 1 个 BF16 RCR instance。
-- HCU grouped conv 当前枚举 1050 个 instance。
-- PyTorch TorchInductor 可发现 CK instance、生成 CK C++、编译 `.so` 并进入 autotune。
-- 当前 e2e shape 下 CK 比 ATEN 慢，因此最终图选择 ATEN fallback。
-
-后续重点是补更多 HCU GEMM/Batched GEMM instance，并在 `gfx938` 上做 shape 级 benchmark。
+7. 按“安装与验证”运行生成器测试，核对新增实例的参数及公开接口。
+8. 在目标 HCU 上验证编译与数值结果；若要把实例列为某类形状的优选项，再测量对应形状的性能。

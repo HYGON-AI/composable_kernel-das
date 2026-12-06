@@ -4,6 +4,5 @@
 #pragma once
 
 // Compatibility include for callers built against the original gfx936 name.
-// New code should include grouped_gemm_bw_family_selected.hpp and call the
-// canonical bw_family symbols.
+// The shared large-tile entry points are declared in the header below.
 #include "ck_tile/ops/gemm/grouped_gemm_bw_family_selected.hpp"

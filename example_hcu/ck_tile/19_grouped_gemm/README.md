@@ -210,7 +210,7 @@ workspace 缓存及框架注册仍由第三方负责。
 gfx938 编译时，第三方 target 除指定 `--offload-arch=gfx938` 外，还需要在
 host 编译阶段定义 `CK_TILE_HCU_QUANT_GEMM_GFX938=1`；本目录 CMake 已自动处理。
 gfx946 对应宏为 `CK_TILE_HCU_QUANT_GEMM_GFX946=1`，目前只是代码预留，尚未在
-当前 nmz-2 工具链上编译验证。
+当前 gfx938 工具链上编译验证。
 
 当前没有为 quant grouped GEMM 新增稳定 C ABI。下面的
 `ck_tile_hcu_grouped_gemm_run` 只覆盖非量化 FP16/BF16 grouped GEMM，不能用它

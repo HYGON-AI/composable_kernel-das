@@ -16,15 +16,15 @@
 
 1. 先构建 benchmark（构建目录名称可以自定，gfx936/gfx938 均可）：
 
-   ``cmake --build build_device_args_example_bw --target tile_example_grouped_gemm_device_args_benchmark -j 16``
+   ``cmake --build build_grouped_gemm_device_args --target tile_example_grouped_gemm_device_args_benchmark -j 16``
 
 2. 先用 ``--dry-run`` 检查筛选结果和最终命令，不启动 GPU：
 
-   ``python3 run_grouped_gemm_device_args_cases.py --binary=build_device_args_example_bw/bin/tile_example_grouped_gemm_device_args_benchmark --cases=example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args_cases_example.csv --output-dir=hygon_tmp/grouped_gemm/dry_run --case-ids=uniform_fp16_nt_g4 --blas-root=/wksp/hipblaslt-install --dry-run``
+   ``python3 run_grouped_gemm_device_args_cases.py --binary=build_grouped_gemm_device_args/bin/tile_example_grouped_gemm_device_args_benchmark --cases=example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args_cases_example.csv --output-dir=hygon_tmp/grouped_gemm/dry_run --case-ids=uniform_fp16_nt_g4 --blas-root=/wksp/hipblaslt-install --dry-run``
 
 3. 运行一组或多组正式复测：
 
-   ``python3 run_grouped_gemm_device_args_cases.py --binary=build_device_args_example_bw/bin/tile_example_grouped_gemm_device_args_benchmark --cases=example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args_cases_example.csv --output-dir=hygon_tmp/grouped_gemm/results --dtypes=bf16 --layouts=NT,NN,TN --group-counts=1,3,4,5,8 --blas-root=/wksp/hipblaslt-install``
+   ``python3 run_grouped_gemm_device_args_cases.py --binary=build_grouped_gemm_device_args/bin/tile_example_grouped_gemm_device_args_benchmark --cases=example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args_cases_example.csv --output-dir=hygon_tmp/grouped_gemm/results --dtypes=bf16 --layouts=NT,NN,TN --group-counts=1,3,4,5,8 --blas-root=/wksp/hipblaslt-install``
 
 也可以用 ``--case-ids=id1,id2`` 精确选择用例。``--dtypes``、``--layouts``、
 ``--group-counts`` 和 ``--case-ids`` 同时给出时取交集。G16 占用通常更高，建议与

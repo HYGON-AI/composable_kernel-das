@@ -150,7 +150,6 @@ gdn_decode_example::launch_bf16_raw_beta(a, raw_beta_fp32_dev, stream);
 
 |配置|gfx936|gfx938|
 |---|---|---|
-|设备报告型号|BW200 / UBB BW1000|BW1101|
 |CU数|80|64|
 |显存|约64 GiB|约144 GiB|
 |L2|8 MiB|8 MiB|

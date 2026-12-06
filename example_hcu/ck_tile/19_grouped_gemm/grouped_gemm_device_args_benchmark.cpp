@@ -27,7 +27,7 @@
  * tree；下面以 gfx936 为例，其他架构只需修改 GPU_TARGETS：
  *
  *   resource_dir=$(/opt/dtk/bin/aicc -print-resource-dir)
- *   cmake -S . -B build_device_args_example_bw \
+ *   cmake -S . -B build_grouped_gemm_device_args \
  *       -DCMAKE_PREFIX_PATH=/opt/dtk \
  *       -DCMAKE_CXX_COMPILER=/opt/dtk/bin/aicc \
  *       -DCMAKE_CXX_FLAGS="-std=c++17 -O3 -ftemplate-backtrace-limit=0 -fPIE -Wno-gnu-line-marker" \
@@ -38,7 +38,7 @@
  *       -DGPU_TARGETS=gfx936 \
  *       -DHIP_CLANG_INCLUDE_PATH="${resource_dir}/include" \
  *       -DCK_GROUPED_GEMM_HIPBLASLT_ROOT=/wksp/hipblaslt-install
- *   cmake --build build_device_args_example_bw \
+ *   cmake --build build_grouped_gemm_device_args \
  *       --target tile_example_grouped_gemm_device_args_benchmark -j 16
  *
  * 必须在首次配置这个 build tree 时选择 aicc。若 CMakeCache.txt 已把
@@ -53,7 +53,7 @@
  * 三、基本运行方法
  * --------------
  *
- *   ./build_device_args_example_bw/bin/\
+ *   ./build_grouped_gemm_device_args/bin/\
  *       tile_example_grouped_gemm_device_args_benchmark \
  *       --m=2048 --n=2048 --k=2048 --groups=4 \
  *       --dtype=bf16 --layout=TN --backend=both \
@@ -179,7 +179,7 @@
  * 本身的逗号冲突；runner 调用本程序时会转换回逗号：
  *
  *   runner=example_hcu/ck_tile/19_grouped_gemm/run_grouped_gemm_device_args_cases.py
- *   binary=build_device_args_example_bw/bin/tile_example_grouped_gemm_device_args_benchmark
+ *   binary=build_grouped_gemm_device_args/bin/tile_example_grouped_gemm_device_args_benchmark
  *   cases=example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args_cases_example.csv
  *   python3 "$runner" --binary="$binary" --cases="$cases" \
  *     --output-dir=hygon_tmp/grouped_gemm_results \
