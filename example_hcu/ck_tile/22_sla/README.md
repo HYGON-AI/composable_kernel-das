@@ -118,7 +118,7 @@ build/bin/tile_example_sla_sizes
 
 以下数据来自 OpenDAS 原实现，未在本次迁移中复测，不代表当前提交性能。
 
-- GPU target：gfx936 (BW151)
+- GPU target：gfx936
 - Precision：BF16
 - topk_ratio：0.1
 
@@ -154,5 +154,5 @@ build/bin/tile_example_sla_sizes
 ## 来源
 
 迁移自 OpenDAS Composable Kernel MR !4（`f97100715024afbc09884ab5d7c4f3f2a12e2b58`），
-保留原许可证和版权声明，并按本仓库规范补充海光修改声明。
+保留原许可证和版权声明，并按本仓库规范补充修改声明。
 BWD 示例验证 sparse attention 梯度；不提供融合 linear 分支的 backward。

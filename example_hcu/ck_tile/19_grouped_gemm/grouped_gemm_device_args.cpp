@@ -55,7 +55,6 @@ ck_tile_hcu_grouped_gemm_bw_family_bf16_nn_rr_fast_vmem3_early_final_barrier_ck_
 #endif
 
 #if defined(CK_TILE_GROUPED_GEMM_DEVICE_ARGS_HAS_V7_V8_BF16)
-// Declared in grouped_gemm_bw_family_selected.hpp (with the enable switches).
 // The v7 instances take one extra argument the other families do not need: an
 // upper bound on the (group, m tile, n tile) tile count, rounded up to a whole
 // number of CTAs. Their config is non-persistent (one tile per CTA, by
@@ -310,9 +309,8 @@ int convert_problem(const ck_tile_hcu_grouped_gemm_problem_v1* source,
     if(!ck_tile_hcu_grouped_gemm_bf16_tn_logical_k_tail_enabled())
         policy.enable_bf16_tn_logical_k_tail = false;
 
-    // v7 NN / TN: opt-in, so the env switch is the ENABLE side here (the
-    // selector's own default is false). See
-    // grouped_gemm_bw_family_selected.hpp for the switch semantics.
+    // The v7 NN and v8 TN kernels are opt-in. Their environment switches
+    // enable routes that the selector disables by default.
     policy.enable_bf16_v7_nn = ck_tile_hcu_grouped_gemm_bf16_v7_nn_enabled();
     policy.enable_bf16_v8_tn = ck_tile_hcu_grouped_gemm_bf16_v8_tn_enabled();
 

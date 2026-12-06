@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Hygon Info Technologies Ltd.
 // SPDX-License-Identifier: MIT
 
-// Isolate the BW-family large aligned RC specialization so the normal FP16
+// Isolate the large aligned RC specialization so the normal FP16
 // translation unit keeps every existing V4, padded, Split-K and multi-D path.
 #define CK_TILE_GROUPED_GEMM_TRITON_OPERAND_PARTIAL_OVERLAP
 #define CK_TILE_GROUPED_GEMM_TRITON_OPERAND_PARTIAL_LATE

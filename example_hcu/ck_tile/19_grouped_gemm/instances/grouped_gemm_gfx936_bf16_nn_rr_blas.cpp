@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Hygon Info Technologies Ltd.
 // SPDX-License-Identifier: MIT
 
-// Isolate the validated BW-family BF16 R,R grad-X specialization from the
+// Isolate the validated large-tile BF16 R,R grad-X specialization from the
 // existing R,C forward translation unit. The four-stage circular LDS
 // producer/consumer follows the selected custom hipBLASLt schedule while the
 // scalar-m0 variant remains the fastest correct CK control.

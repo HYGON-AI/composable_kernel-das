@@ -94,7 +94,7 @@ struct GroupedGemmSelectorPolicy
     // still set this field false to roll the narrow fixed-M route back to V4 64x128 M01=1.
     bool enable_p2_bf16_g8_v4_64_m01_4_gfx936 = true;
     // Production default after independent gfx936 correctness/focused validation. Callers can
-    // still set this field false to roll the exact FC2 NN route back to bw_family_selected.
+    // still set this field false to restore the default large-tile kernel for this FC2 NN shape.
     bool enable_p2_bf16_g8_gfx936_fc2_nn_fast_vmem3 = true;
     // Production default after dual-session focused/full316 validation. Callers can
     // still set this field false to roll the narrow gfx938 FC1 route back to MLS.

@@ -75,7 +75,7 @@ extern "C" int ck_tile_hcu_grouped_gemm_v8_bf16_tn_device_args(
     hipStream_t stream,
     std::uint64_t tile_slots);
 
-// Launch the selected BW-family FP16/BF16 grouped-GEMM kernels from an
+// Launch the selected large-tile FP16/BF16 grouped-GEMM kernels from an
 // existing device array of ck_tile::GemmTransKernelArg. The validated family
 // currently covers gfx936 and gfx938 under the same aligned-shape contract.
 #define CK_TILE_DECLARE_BW_FAMILY_GROUPED_GEMM_ENTRY(suffix)                        \

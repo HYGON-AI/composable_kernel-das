@@ -2,7 +2,7 @@
 
 # 1. Composable Kernel 简介
 
-Composable Kernel（CK）是面向 HIP/HCU/GPU 的高性能算子模板库，核心目标是用 tile-based programming model 和 tensor coordinate transformation 组织矩阵乘、卷积、归一化、注意力、MoE 等深度学习算子。当前 `composable_kernel` 工程是在源基础上适配海光 HCU 的源码树，包含传统 `ck` device operator、`ck_tile` tile-programming operator、示例程序、profiler、Python 侧 ck4inductor 适配等模块。
+Composable Kernel（CK）是面向 HIP/HCU/GPU 的高性能算子模板库，核心目标是用 tile-based programming model 和 tensor coordinate transformation 组织矩阵乘、卷积、归一化、注意力、MoE 等深度学习算子。本仓库适配了 HCU，包含传统 `ck` device operator、`ck_tile` tile-programming operator、示例程序、profiler、Python 侧 ck4inductor 适配等模块。
 
 本文档只整理HCU适配 `example_hcu` 中示例调用到的接口。
 
@@ -15,11 +15,11 @@ Composable Kernel（CK）是面向 HIP/HCU/GPU 的高性能算子模板库，核
 - DTK 或 ROCm HIP 工具链。HCU 环境优先使用 `/opt/dtk/bin/aicc`，其次使用 `/opt/dtk/llvm/bin/hipcc`。
 - CMake 3.14 及以上。
 - Python3。`ck_tile` 的 FMHA、LayerNorm、RMSNorm 等示例包含代码生成脚本，配置或构建时可能调用 Python。
-- GPU target 按机器选择。NMZ/gfx938 常用 `GPU_TARGETS="gfx938"`；双架构包可用 `GPU_TARGETS="gfx936;gfx938"`。
+- GPU target 按机器选择。gfx938 常用 `GPU_TARGETS="gfx938"`；双架构包可用 `GPU_TARGETS="gfx936;gfx938"`。
 
 ### 1.1.2 开发构建
 
-开发构建脚本为 `script/cmake-ck-dev.sh`，默认开启 `BUILD_EXAMPLE=ON`，并配置目标机器架构，如NMZ使用 `GPU_TARGETS="gfx938"`：
+开发构建脚本为 `script/cmake-ck-dev.sh`，默认开启 `BUILD_EXAMPLE=ON`，并配置目标机器架构，如使用 `GPU_TARGETS="gfx938"`：
 
 ```bash
 mkdir -p build_dev

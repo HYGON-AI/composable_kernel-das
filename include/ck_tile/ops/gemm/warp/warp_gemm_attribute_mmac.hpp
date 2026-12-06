@@ -9,7 +9,7 @@
 
 namespace ck_tile {
 
-// [HCU移植] MMAC（海光 HCU 原生矩阵指令）warp GEMM 的基类。对应上游 github CK 的
+// [HCU移植] MMAC（HCU 原生矩阵指令）warp GEMM 的基类。对应上游 github CK 的
 // MFMA 版本（WarpGemmAttributeMfmaIterateK）。注意：本基类的 CWarpDstrEncoding 必须
 // 维持与 HCU GEMM example（03_gemm/19_grouped_gemm）一致的 C 寄存器布局，FMHA 所需的
 // 裸硬件布局/转置布局一律走下面派生的 ...IterateKCRaw / ...IterateKLitLts，切勿改基类。
