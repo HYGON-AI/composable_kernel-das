@@ -1,0 +1,5 @@
+# Independent BF16 NN decode provider, target-local compile options in CMakeLists.txt.
+instances/w16a16_nn/grouped_gemm_bf16_nn_decode_mainline_device_args.cpp
+instances/w16a16_nn/grouped_gemm_bf16_nn_decode_cooperative_device_args.cpp
+instances/w16a16_nn/grouped_gemm_bf16_nn_decode_tile_order_device_args.cpp
+instances/w16a16_nn/grouped_gemm_bf16_nn_decode_splitk_device_args.cpp
