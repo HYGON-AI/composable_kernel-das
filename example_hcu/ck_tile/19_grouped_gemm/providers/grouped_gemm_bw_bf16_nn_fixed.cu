@@ -4,4 +4,4 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX: SPDX-License-Identifier: MIT
 #define CK_TILE_GROUPED_GEMM_DEVICE_ARGS_ONLY
-#include "instances/grouped_gemm_gfx936_bf16_nn_rr_fixed_srd_lds8.cpp"
+#include "instances/w16a16_nn/grouped_gemm_gfx936_bf16_nn_rr_fixed_srd_lds8.cpp"

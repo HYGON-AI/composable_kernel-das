@@ -1,0 +1,2 @@
+# CK-owned W8A8 INT8 NT provider source manifest; compile with gfx936 HCU HIP toolchain.
+providers/grouped_gemm_w8a8_int8_nt.cu

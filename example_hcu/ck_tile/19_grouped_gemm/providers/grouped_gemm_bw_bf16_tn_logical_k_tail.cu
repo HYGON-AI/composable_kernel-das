@@ -4,4 +4,4 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX: SPDX-License-Identifier: MIT
 #define CK_TILE_GROUPED_GEMM_DEVICE_ARGS_ONLY
-#include "instances/grouped_gemm_gfx936_bf16_tn_blas_transposed_logical_k_tail.cpp"
+#include "instances/w16a16_nt/grouped_gemm_gfx936_bf16_tn_blas_transposed_logical_k_tail.cpp"

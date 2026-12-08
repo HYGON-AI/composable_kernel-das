@@ -6,4 +6,4 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX: SPDX-License-Identifier: MIT
 #define CK_TILE_GROUPED_GEMM_DEVICE_ARGS_REGISTRY_ONLY
-#include "instances/grouped_gemm_fp16.cpp"
+#include "instances/common/grouped_gemm_fp16.cpp"

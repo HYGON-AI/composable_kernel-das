@@ -1,0 +1,9 @@
+# V7/V8 providers for ck_tile_hcu_grouped_gemm_v7_v8_bf16 only.
+# Paths are relative to this directory. Retain the target-local codegen flags
+# in CMakeLists.txt when building these sources outside the archive.
+instances/w16a16_nn/grouped_gemm_v7_bf16_nn_uniform_device_args.cpp
+instances/w16a16_nn/grouped_gemm_v7_bf16_nn_small_m_k16_device_args.cpp
+instances/w16a16_nn/grouped_gemm_v7_bf16_nn_small_m_k32_device_args.cpp
+instances/w16a16_nn/grouped_gemm_v7_bf16_nn_tail_device_args.cpp
+instances/w16a16_nn/grouped_gemm_v7_bf16_nn_swizzle_wasp_device_args.cpp
+instances/w16a16_nt/grouped_gemm_v8_bf16_tn_device_args.cpp
