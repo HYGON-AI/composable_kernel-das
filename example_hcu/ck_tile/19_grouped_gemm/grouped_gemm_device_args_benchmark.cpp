@@ -10,7 +10,8 @@
  * 本程序用于在同一个进程、同一块 HCU、同一批输入数据上比较：
  *
  *   1. CK versioned device-args C ABI 选择并运行的预编译 grouped GEMM；
- *   2. 传统 hipBLAS 或 hipBLASLt 逐组 GEMM 基线。
+ *   2. 普通模式使用 hipBLAS 或 hipBLASLt 逐组 GEMM；FP32 累加模式使用
+ *      hipBLASLt GroupedGemm，一次提交整个 grouped 请求。
  *
  * CK 路径遵循 Problem -> pure selector -> stable InstanceId -> candidate registry ->
  * 预编译 kernel 的生产调用流程。运行时参数只选择已经编译进 ELF 的 C++ template
@@ -192,6 +193,9 @@
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
+#if defined(CK_GROUPED_GEMM_BENCHMARK_FP32_HIPBLASLT)
+#include <hipblaslt/hipblaslt-ext.hpp>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -219,6 +223,9 @@
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
 #include "grouped_gemm.hpp"
 
+extern "C" int ck_grouped_gemm_fp32_write_benchmark(
+    int dtype, void* args, int groups, std::uint32_t num_cu, hipStream_t stream);
+
 namespace {
 
 struct Options
@@ -244,6 +251,9 @@ struct Options
     bool include_args_build = true;
     bool allow_empty_groups = false;
     bool group_count_explicit = false;
+    bool fp32_accumulate      = false;
+    bool compare_write        = false;
+    int lt_heuristics         = 32;
 };
 
 [[noreturn]] void print_usage_and_exit(const char* program, int code)
@@ -259,6 +269,7 @@ struct Options
        << "  --time=1 --warmup=10 --samples=30 --correctness-repeats=3\n"
        << "  --num-cu=0 --validate=0|1 --include-args-build=0|1\n"
        << "  --allow-empty-groups=0|1 --blas-streams=1|4\n"
+       << "  --fp32-accumulate=0|1 --compare-write=0|1 --lt-heuristics=1..32\n"
        << "\n"
        << "说明: 显式 --blas-lib 优先；其次为 --blas-root、"
           "CK_GROUPED_GEMM_BLAS_LIBRARY、PRIMUS_TURBO_HIPBLASLT_HOME、"
@@ -367,6 +378,12 @@ Options parse_options(int argc, char* argv[])
             options.include_args_build = parse_positive_or_zero(name, value) != 0;
         else if(name == "allow-empty-groups")
             options.allow_empty_groups = parse_positive_or_zero(name, value) != 0;
+        else if(name == "fp32-accumulate")
+            options.fp32_accumulate = parse_positive_or_zero(name, value) != 0;
+        else if(name == "compare-write")
+            options.compare_write = parse_positive_or_zero(name, value) != 0;
+        else if(name == "lt-heuristics")
+            options.lt_heuristics = parse_positive_or_zero(name, value);
         else
             throw std::runtime_error("未知选项: " + argument);
     }
@@ -389,7 +406,8 @@ Options parse_options(int argc, char* argv[])
         options.group_count = static_cast<int>(options.group_lengths.size());
         const std::int64_t effective =
             std::accumulate(options.group_lengths.begin(), options.group_lengths.end(), std::int64_t{0});
-        if(effective <= 0)
+        if(effective <= 0 && !(options.fp32_accumulate && options.allow_empty_groups &&
+                              options.variable_capacity > 0))
             throw std::runtime_error("--group-lengths 至少包含一个正数");
         if(options.variable_capacity == 0)
             options.variable_capacity = effective;
@@ -417,6 +435,28 @@ Options parse_options(int argc, char* argv[])
         throw std::runtime_error("--blas-streams 只支持 1 或 4");
     if(!options.blas_library.empty() && !options.blas_root.empty())
         throw std::runtime_error("--blas-lib 与 --blas-root 不能同时指定");
+    if(options.compare_write && !options.fp32_accumulate)
+        throw std::runtime_error("--compare-write=1 requires --fp32-accumulate=1");
+    if(options.fp32_accumulate)
+    {
+        if(options.layout != "TN" || options.group_lengths.empty() || options.m % 2 != 0 ||
+           options.n % 2 != 0)
+            throw std::runtime_error(
+                "FP32 accumulation requires TN, --group-lengths, and positive even M/N");
+        if(options.lt_heuristics < 1 || options.lt_heuristics > 32)
+            throw std::runtime_error("--lt-heuristics must be in [1, 32]");
+        if(options.backend != "ck" &&
+           (options.blas_streams != 1 || !options.blas_library.empty() ||
+            !options.blas_root.empty()))
+            throw std::runtime_error(
+                "FP32 mode uses the CMake-linked hipBLASLt GroupedGemm on one stream");
+        if(options.backend != "ck" &&
+           std::any_of(options.group_lengths.begin(), options.group_lengths.end(),
+                       [](auto k) { return k == 0; }))
+            throw std::runtime_error(
+                "FP32 hipBLASLt comparison requires positive K in every group; "
+                "use --backend=ck for empty groups");
+    }
     return options;
 }
 
@@ -632,11 +672,11 @@ void initialize_inputs(const Options& options,
 // 关键流程 4：和 Primus 一样，在 GPU 上构造 GemmTransKernelArg 数组。
 // selector 若声明 C_TRANSPOSED_VIEW contract，则将 TN 问题改写成 C^T=B^T*A，
 // 仅交换 descriptor 解释，不移动 A/B/C 的物理数据。
-template <typename T>
+template <typename T, typename Out>
 __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
                                   const T* a,
                                   const T* b,
-                                  T* c,
+                                  Out* c,
                                   const std::int64_t* group_lengths,
                                   const std::int64_t* group_offsets,
                                   int group_count,
@@ -653,7 +693,9 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
     const bool variable_k = layout == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_TN_V1;
     const std::int64_t length = group_lengths[group];
     const std::int64_t offset = group_offsets[group];
-    const int m = variable_k ? (length > 0 ? common_m : 0) : static_cast<int>(length);
+    constexpr bool fp32_output = std::is_same_v<Out, float>;
+    const int m = variable_k ? (length > 0 || fp32_output ? common_m : 0)
+                             : static_cast<int>(length);
     const int k = variable_k ? static_cast<int>(length) : common_k;
     const std::size_t a_offset = static_cast<std::size_t>(offset) *
                                  (variable_k ? common_m : common_k);
@@ -665,7 +707,7 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
                                      : static_cast<std::size_t>(offset) * n;
     auto& karg = args[group].group_karg;
 
-    if(transposed_output_view)
+    if(transposed_output_view || fp32_output)
     {
         const_cast<std::array<const void*, 1>&>(karg.as_ptr)[0] = b + b_offset;
         const_cast<std::array<const void*, 1>&>(karg.bs_ptr)[0] = a + a_offset;
@@ -675,7 +717,7 @@ __global__ void build_device_args(ck_tile::GemmTransKernelArg* args,
         karg.K                                                    = k;
         karg.stride_As[0]                                         = n;
         karg.stride_Bs[0]                                         = common_m;
-        karg.stride_E                                             = n;
+        karg.stride_E                                             = fp32_output ? common_m : n;
         karg.k_batch                                              = 1;
         return;
     }
@@ -699,25 +741,20 @@ class DynamicHipBlas
     using CreateFn = hipblasStatus_t (*)(hipblasHandle_t*);
     using DestroyFn = hipblasStatus_t (*)(hipblasHandle_t);
     using SetStreamFn = hipblasStatus_t (*)(hipblasHandle_t, hipStream_t);
-    using GemmExFn = hipblasStatus_t (*)(hipblasHandle_t,
-                                         hipblasOperation_t,
-                                         hipblasOperation_t,
-                                         int,
-                                         int,
-                                         int,
-                                         const void*,
-                                         const void*,
-                                         hipblasDatatype_t,
-                                         int,
-                                         const void*,
-                                         hipblasDatatype_t,
-                                         int,
-                                         const void*,
-                                         void*,
-                                         hipblasDatatype_t,
-                                         int,
-                                         hipblasDatatype_t,
-                                         hipblasGemmAlgo_t);
+    using GemmExFn = decltype(&hipblasGemmEx);
+
+    // Older hipBLAS headers use a data-type enum for the compute parameter.
+    template <typename... Args>
+    hipblasStatus_t run_gemm_fp32(Args&&... args) const
+    {
+        if constexpr(std::is_invocable_v<GemmExFn,
+                                         Args...,
+                                         decltype(HIPBLAS_COMPUTE_32F),
+                                         hipblasGemmAlgo_t>)
+            return gemm_ex_(std::forward<Args>(args)..., HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+        else
+            return gemm_ex_(std::forward<Args>(args)..., HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT);
+    }
 
     void* library_          = nullptr;
     hipblasHandle_t handle_ = nullptr;
@@ -790,7 +827,7 @@ public:
                       hipStream_t stream)
     {
         hipblas_check(set_stream_(handle_, stream), "hipblasSetStream");
-        const hipblasDatatype_t data_type =
+        const auto data_type =
             std::is_same_v<T, ck_tile::half_t> ? HIPBLAS_R_16F : HIPBLAS_R_16B;
         const float alpha = 1.0f;
         const float beta  = 0.0f;
@@ -811,7 +848,7 @@ public:
                 continue;
             const int lda = b_col ? group_k : options.n;
             const int ldb = a_col ? group_m : group_k;
-            hipblas_check(gemm_ex_(handle_,
+            hipblas_check(run_gemm_fp32(handle_,
                                    trans_b_logical,
                                    trans_a_logical,
                                    options.n,
@@ -827,9 +864,7 @@ public:
                                    &beta,
                                    c + plan.c_offset(options, group),
                                    data_type,
-                                   options.n,
-                                   HIPBLAS_R_32F,
-                                   HIPBLAS_GEMM_DEFAULT),
+                                   options.n),
                           "hipblasGemmEx");
         }
     }
@@ -1335,9 +1370,447 @@ void print_timing(const char* backend,
               << " tflops=" << tflops << std::endl;
 }
 
+struct BenchmarkStream
+{
+    hipStream_t stream = nullptr;
+    BenchmarkStream()
+    { hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "hipStreamCreate"); }
+    ~BenchmarkStream() { (void)hipStreamDestroy(stream); }
+    BenchmarkStream(const BenchmarkStream&)            = delete;
+    BenchmarkStream& operator=(const BenchmarkStream&) = delete;
+};
+
+CK_TILE_HOST_DEVICE float fp32_benchmark_input(std::size_t row, std::size_t col, bool lhs)
+{
+    const auto hash =
+        row * (lhs ? 0x9e3779b9U : 0x85ebca6bU) + col * (lhs ? 0xc2b2ae35U : 0x27d4eb2fU);
+    return static_cast<float>(static_cast<int>((hash ^ (hash >> 16)) % 15) - 7) / 16.0f;
+}
+
+CK_TILE_HOST_DEVICE float fp32_benchmark_old_output(std::size_t i)
+{ return static_cast<float>(static_cast<int>(i % 13) - 6) / 8.0f; }
+
+template <typename T>
+__global__ void initialize_fp32_benchmark_input(T* ptr, std::size_t size, int columns, bool lhs)
+{
+    for(std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < size;
+        i += gridDim.x * blockDim.x)
+        ptr[i] = ck_tile::type_convert<T>(fp32_benchmark_input(i / columns, i % columns, lhs));
+}
+
+__global__ void initialize_fp32_benchmark_output(float* out, std::size_t size)
+{
+    for(std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < size;
+        i += gridDim.x * blockDim.x)
+        out[i] = fp32_benchmark_old_output(i);
+}
+
+#if defined(CK_GROUPED_GEMM_BENCHMARK_FP32_HIPBLASLT)
+class HipBlasLtHandle
+{
+    hipblasLtHandle_t handle_ = nullptr;
+
+    public:
+    HipBlasLtHandle() { hipblas_check(hipblasLtCreate(&handle_), "hipblasLtCreate"); }
+    ~HipBlasLtHandle() { (void)hipblasLtDestroy(handle_); }
+    HipBlasLtHandle(const HipBlasLtHandle&)            = delete;
+    HipBlasLtHandle& operator=(const HipBlasLtHandle&) = delete;
+    hipblasLtHandle_t get() const { return handle_; }
+};
+
+template <typename T>
+class Fp32LtGrouped
+{
+    static constexpr std::size_t WorkspaceBytes = 32 * 1024 * 1024;
+    static constexpr hipDataType InputType =
+        std::is_same_v<T, ck_tile::bf16_t> ? HIP_R_16BF : HIP_R_16F;
+    static constexpr const char* KernelFamily =
+        std::is_same_v<T, ck_tile::bf16_t> ? "_BSS_" : "_HSS_";
+    HipBlasLtHandle handle_;
+    hipblaslt_ext::GroupedGemm gemm_{handle_.get(),
+                                     HIPBLAS_OP_N,
+                                     HIPBLAS_OP_T,
+                                     InputType,
+                                     InputType,
+                                     HIP_R_32F,
+                                     HIP_R_32F,
+                                     HIPBLAS_COMPUTE_32F};
+    ck_tile::DeviceMem workspace_{WorkspaceBytes};
+    ck_tile::DeviceMem device_args_;
+    const float alpha_ = 1.0f;
+    const float beta_;
+
+    public:
+    Fp32LtGrouped(const Options& options,
+                  const GroupPlan& plan,
+                  const T* a,
+                  const T* b,
+                  float* out,
+                  float beta,
+                  hipStream_t stream)
+        : device_args_{plan.lengths.size() * sizeof(hipblaslt_ext::UserArguments)}, beta_(beta)
+    {
+        const auto groups = options.group_count;
+        std::vector<std::int64_t> m(groups, options.m), n(groups, options.n), k = plan.lengths;
+        std::vector<std::int64_t> batch(groups, 1);
+        std::vector<hipblaslt_ext::GemmEpilogue> epilogues(groups);
+        std::vector<hipblaslt_ext::GemmInputs> inputs(groups);
+        for(int group = 0; group < groups; ++group)
+        {
+            auto& input = inputs[group];
+            // Column-major [M,N] has the same storage as transposed row-major [N,M].
+            input.setA(a + plan.a_offset(options, group));
+            input.setB(b + plan.b_offset(options, group));
+            input.setC(out + plan.c_offset(options, group));
+            input.setD(out + plan.c_offset(options, group));
+            input.setAlpha(&alpha_);
+            input.setBeta(&beta_);
+        }
+        hipblas_check(gemm_.setProblem(m, n, k, batch, epilogues, inputs), "grouped setProblem");
+        tune(options.lt_heuristics, groups, stream);
+    }
+
+    void run(hipStream_t stream)
+    { hipblas_check(gemm_.run(device_args_.GetDeviceBuffer(), stream), "grouped run"); }
+
+    private:
+    void tune(int limit, int groups, hipStream_t stream)
+    {
+        using hipblaslt_ext::getIndexFromAlgo;
+        hipblaslt_ext::GemmPreference preference;
+        preference.setMaxWorkspaceBytes(WorkspaceBytes);
+        std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
+        if(gemm_.algoGetHeuristic(limit, preference, candidates) != HIPBLAS_STATUS_SUCCESS)
+            candidates.clear();
+        const auto heuristic_count = candidates.size();
+        std::size_t enumerated     = 0;
+        std::vector<int> checked;
+        std::vector<hipblaslt_ext::UserArguments> args(groups);
+        const auto upload_args = [&] {
+            if(gemm_.getDefaultValueForDeviceUserArguments(args.data()) != HIPBLAS_STATUS_SUCCESS)
+                return false;
+            // GPU descriptors are already resident when a timed request starts.
+            hip_check(hipMemcpyAsync(device_args_.GetDeviceBuffer(),
+                                     args.data(),
+                                     args.size() * sizeof(args.front()),
+                                     hipMemcpyHostToDevice,
+                                     stream),
+                      "copy grouped user arguments");
+            return true;
+        };
+        EventTimer timer;
+        double best = std::numeric_limits<double>::infinity();
+        hipblasLtMatmulAlgo_t selected{};
+        std::string selected_name;
+        int timed          = 0;
+        const auto enqueue = [&] { run(stream); };
+        const auto scan    = [&] {
+            for(auto& candidate : candidates)
+            {
+                if(timed == limit)
+                    break;
+                const int id = getIndexFromAlgo(candidate.algo);
+                if(std::find(checked.begin(), checked.end(), id) != checked.end())
+                    continue;
+                checked.push_back(id);
+                std::size_t required = 0;
+                if(candidate.state != HIPBLAS_STATUS_SUCCESS ||
+                   gemm_.isAlgoSupported(candidate.algo, required) != HIPBLAS_STATUS_SUCCESS ||
+                   required > WorkspaceBytes ||
+                   gemm_.initialize(candidate.algo, workspace_.GetDeviceBuffer(), true, stream) !=
+                       HIPBLAS_STATUS_SUCCESS)
+                    continue;
+                const auto name = gemm_.getKernelName();
+                if(name.find(KernelFamily) == std::string::npos ||
+                   name.find("_GG_") == std::string::npos || !upload_args())
+                    continue;
+                enqueue();
+                enqueue();
+                std::vector<float> samples;
+                for(int i = 0; i < 5; ++i)
+                    samples.push_back(timer.measure(stream, enqueue));
+                const auto median = summarize(samples).median;
+                ++timed;
+                if(median < best)
+                {
+                    best          = median;
+                    selected      = candidate.algo;
+                    selected_name = name;
+                }
+            }
+        };
+        scan();
+        if(timed < limit)
+        {
+            candidates.clear();
+            if(hipblaslt_ext::getAllAlgos(handle_.get(),
+                                          hipblaslt_ext::GemmType::HIPBLASLT_GROUPED_GEMM,
+                                          HIPBLAS_OP_N,
+                                          HIPBLAS_OP_T,
+                                          InputType,
+                                          InputType,
+                                          HIP_R_32F,
+                                          HIP_R_32F,
+                                          HIPBLAS_COMPUTE_32F,
+                                          candidates) == HIPBLAS_STATUS_SUCCESS)
+            {
+                enumerated = candidates.size();
+                scan();
+            }
+        }
+        if(selected_name.empty())
+            throw std::runtime_error("No native hipBLASLt GroupedGemm candidate in " +
+                                     std::string(KernelFamily) +
+                                     " supports the requested shape and beta");
+        hipblas_check(gemm_.initialize(selected, workspace_.GetDeviceBuffer(), true, stream),
+                      "grouped initialize selected");
+        if(!upload_args())
+            throw std::runtime_error("Failed to prepare selected GroupedGemm device arguments");
+        hip_check(hipStreamSynchronize(stream), "prepare selected grouped user arguments");
+        std::cout << "LT_SELECTED beta=" << beta_ << " kernel=" << selected_name
+                  << " algo=" << getIndexFromAlgo(selected) << " kind=grouped args=device"
+                  << " heuristics=" << heuristic_count << " enumerated=" << enumerated
+                  << " checked=" << checked.size() << " timed_candidates=" << timed
+                  << " workspace_limit=" << WorkspaceBytes << '\n';
+    }
+};
+#endif
+
+struct Fp32BenchmarkPath
+{
+    const char* name;
+    bool accumulate;
+    std::function<void()> enqueue;
+    std::vector<float> samples;
+};
+
+template <typename T>
+int run_fp32_accumulate(const Options& options)
+{
+    const bool use_ck = options.backend != "blas";
+    const bool use_lt = options.backend != "ck";
+#if !defined(CK_GROUPED_GEMM_BENCHMARK_FP32_HIPBLASLT)
+    if(use_lt)
+        throw std::runtime_error("FP32 hipBLASLt comparison requires "
+                                 "-DCK_GROUPED_GEMM_BENCHMARK_FP32_HIPBLASLT=ON");
+#endif
+    constexpr bool bf16  = std::is_same_v<T, ck_tile::bf16_t>;
+    const GroupPlan plan = make_group_plan(options);
+    const bool ragged =
+        std::adjacent_find(plan.lengths.begin(), plan.lengths.end(), std::not_equal_to<>{}) !=
+        plan.lengths.end();
+    ck_tile_hcu_grouped_gemm_problem_v1 problem{};
+    problem.struct_size   = sizeof(problem);
+    problem.abi_version   = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+    problem.data_type     = bf16 ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1
+                                 : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1;
+    problem.layout        = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_TN_V1;
+    problem.group_count   = options.group_count;
+    problem.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_FP32_TRANSPOSED_ACCUMULATE_V1;
+    if(ragged)
+        problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+    if(options.allow_empty_groups)
+        problem.problem_flags |= CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1;
+    problem.m = common_dimension(options.m);
+    problem.n = common_dimension(options.n);
+    problem.k = device_dimension(plan.capacity);
+
+    ck_tile_hcu_grouped_gemm_selection_v1 selection{};
+    selection.struct_size    = sizeof(selection);
+    selection.abi_version    = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+    const auto select_status = ck_tile_hcu_grouped_gemm_select_device_args_v1(&problem, &selection);
+    if(select_status != 0)
+        throw std::runtime_error("FP32 device-args selection failed: " +
+                                 std::to_string(select_status));
+    ck_tile_hcu_grouped_gemm_candidate_info_v1 candidate{};
+    candidate.struct_size = sizeof(candidate);
+    candidate.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+    if(ck_tile_hcu_grouped_gemm_query_instance_v1(selection.instance_id, &candidate) != 0 ||
+       !(candidate.contract_flags &
+         CK_TILE_HCU_GROUPED_GEMM_CANDIDATE_CONTRACT_FP32_TRANSPOSED_ACCUMULATE_V1))
+        throw std::runtime_error("CK did not return an FP32 accumulation descriptor contract");
+
+    if(use_ck && options.compare_write)
+    {
+        const auto target = ck_tile::get_hcu_target_enum();
+        if(target != ck_tile::hcu_target_enum::gfx936 && target != ck_tile::hcu_target_enum::gfx938)
+            throw std::runtime_error(
+                "The matched DSReadM FP32 overwrite control requires gfx936 or gfx938");
+    }
+    ck_tile::DeviceMem a_buf(plan.a_elements * sizeof(T)), b_buf(plan.b_elements * sizeof(T));
+    ck_tile::DeviceMem out_buf(plan.c_elements * sizeof(float));
+    ck_tile::DeviceMem lengths(plan.lengths.size() * sizeof(std::int64_t));
+    ck_tile::DeviceMem offsets(plan.offsets.size() * sizeof(std::int64_t));
+    ck_tile::DeviceMem args(static_cast<std::size_t>(options.group_count) *
+                            sizeof(ck_tile::GemmTransKernelArg));
+    lengths.ToDevice(plan.lengths.data());
+    offsets.ToDevice(plan.offsets.data());
+    auto* a   = static_cast<T*>(a_buf.GetDeviceBuffer());
+    auto* b   = static_cast<T*>(b_buf.GetDeviceBuffer());
+    auto* out = static_cast<float*>(out_buf.GetDeviceBuffer());
+    BenchmarkStream owner;
+    const auto stream = owner.stream;
+    initialize_fp32_benchmark_input<<<64, 256, 0, stream>>>(a, plan.a_elements, options.m, true);
+    initialize_fp32_benchmark_input<<<64, 256, 0, stream>>>(b, plan.b_elements, options.n, false);
+    const auto reset = [&] {
+        initialize_fp32_benchmark_output<<<64, 256, 0, stream>>>(out, plan.c_elements);
+        hip_check(hipGetLastError(), "initialize FP32 output");
+    };
+    const auto build = [&] {
+        constexpr int threads = 256;
+        build_device_args<<<(options.group_count + threads - 1) / threads, threads, 0, stream>>>(
+            static_cast<ck_tile::GemmTransKernelArg*>(args.GetDeviceBuffer()),
+            a,
+            b,
+            out,
+            static_cast<const std::int64_t*>(lengths.GetDeviceBuffer()),
+            static_cast<const std::int64_t*>(offsets.GetDeviceBuffer()),
+            options.group_count,
+            options.m,
+            options.n,
+            options.k,
+            problem.layout,
+            false);
+        hip_check(hipGetLastError(), "build FP32 device args");
+    };
+    ck_tile_hcu_grouped_gemm_launch_v1 launch{};
+    launch.struct_size          = sizeof(launch);
+    launch.abi_version          = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+    launch.device_args          = args.GetDeviceBuffer();
+    launch.num_cu               = options.num_cu;
+    launch.expected_instance_id = selection.instance_id;
+    launch.stream               = stream;
+
+    std::cout << "SELECT instance=" << selection.instance_id << " name=" << selection.instance_name
+              << " dtype=" << options.dtype << " layout=TN output=fp32 trans_c=1 schedule=static"
+              << " m=" << options.m << " n=" << options.n << " capacity=" << plan.capacity
+              << " groups=" << options.group_count
+              << " include_args_build=" << options.include_args_build
+              << " warmup=" << options.warmup << " samples=" << options.samples << '\n';
+    std::vector<Fp32BenchmarkPath> paths;
+    if(use_ck)
+    {
+        build();
+        paths.push_back({"ck_beta1",
+                         true,
+                         [&] {
+                             if(options.include_args_build)
+                                 build();
+                             const auto status = ck_tile_hcu_grouped_gemm_run_device_args_v1(
+                                 &problem, &launch, nullptr);
+                             if(status != 0)
+                                 throw std::runtime_error("CK FP32 device-args launch failed: " +
+                                                          std::to_string(status));
+                         },
+                         {}});
+        if(options.compare_write)
+            paths.push_back({"ck_beta0",
+                             false,
+                             [&] {
+                                 if(options.include_args_build)
+                                     build();
+                                 const auto status =
+                                     ck_grouped_gemm_fp32_write_benchmark(problem.data_type,
+                                                                          args.GetDeviceBuffer(),
+                                                                          options.group_count,
+                                                                          options.num_cu,
+                                                                          stream);
+                                 if(status != 0)
+                                     throw std::runtime_error("CK FP32 overwrite control failed: " +
+                                                              std::to_string(status));
+                             },
+                             {}});
+    }
+#if defined(CK_GROUPED_GEMM_BENCHMARK_FP32_HIPBLASLT)
+    std::unique_ptr<Fp32LtGrouped<T>> lt_add, lt_write;
+    if(use_lt)
+    {
+        reset();
+        lt_add = std::make_unique<Fp32LtGrouped<T>>(options, plan, a, b, out, 1.0f, stream);
+        paths.push_back({"hipblaslt_beta1", true, [&] { lt_add->run(stream); }, {}});
+        if(options.compare_write)
+        {
+            reset();
+            lt_write = std::make_unique<Fp32LtGrouped<T>>(options, plan, a, b, out, 0.0f, stream);
+            paths.push_back({"hipblaslt_beta0", false, [&] { lt_write->run(stream); }, {}});
+        }
+    }
+#endif
+    if(options.validate)
+    {
+        std::vector<float> actual(plan.c_elements);
+        std::array<std::vector<float>, 2> reference;
+        // Inputs are binary fractions. A CPU dot product verifies group offsets,
+        // transposed storage and the original output term independently of the BLAS path.
+        const auto group_size = static_cast<std::size_t>(options.m) * options.n;
+        for(const auto& path : paths)
+        {
+            reset();
+            for(int r = 0; r < options.correctness_repeats; ++r)
+                path.enqueue();
+            hip_check(hipMemcpyAsync(actual.data(),
+                                     out,
+                                     plan.c_elements * sizeof(float),
+                                     hipMemcpyDeviceToHost,
+                                     stream),
+                      "copy FP32 output");
+            hip_check(hipStreamSynchronize(stream), "validate FP32 output");
+            if(use_ck && use_lt)
+            {
+                // Compare paths with the same beta and initial output.
+                auto& values = reference[path.accumulate];
+                if(values.empty())
+                    values = actual;
+                else if(values != actual)
+                    throw std::runtime_error(std::string(path.name) +
+                                             ": full FP32 output mismatch");
+            }
+            for(int g = 0; g < options.group_count; ++g)
+                for(int sample = 0; sample < 32; ++sample)
+                {
+                    const auto local = (group_size - 1) * sample / 31;
+                    const auto idx   = static_cast<std::size_t>(g) * group_size + local;
+                    float dot        = 0;
+                    for(auto k = plan.offsets[g]; k < plan.offsets[g] + plan.lengths[g]; ++k)
+                        dot += fp32_benchmark_input(k, local % options.m, true) *
+                               fp32_benchmark_input(k, local / options.m, false);
+                    const auto expected = path.accumulate ? fp32_benchmark_old_output(idx) +
+                                                                options.correctness_repeats * dot
+                                                          : dot;
+                    if(!(std::abs(actual[idx] - expected) <= 0.0f))
+                        throw std::runtime_error(std::string(path.name) +
+                                                 ": CPU reference mismatch");
+                }
+            std::cout << "VALIDATE backend=" << path.name << " result=PASS\n";
+        }
+    }
+    if(options.time)
+    {
+        reset();
+        for(int i = 0; i < options.warmup; ++i)
+            for(const auto& path : paths)
+                path.enqueue();
+        hip_check(hipStreamSynchronize(stream), "FP32 warmup");
+        EventTimer timer;
+        for(int i = 0; i < options.samples; ++i)
+            for(std::size_t j = 0; j < paths.size(); ++j)
+            {
+                auto& path = paths[(i + j) % paths.size()];
+                path.samples.push_back(timer.measure(stream, path.enqueue));
+            }
+        for(const auto& path : paths)
+            print_timing(path.name, plan, summarize(path.samples));
+    }
+    hip_check(hipStreamSynchronize(stream), "FP32 benchmark completion");
+    std::cout << "SUMMARY result=PASS\n";
+    return 0;
+}
+
 template <typename T>
 int run(const Options& options)
 {
+    if(options.fp32_accumulate)
+        return run_fp32_accumulate<T>(options);
     const bool run_ck_backend   = options.backend == "ck" || options.backend == "both";
     const bool run_blas_backend = options.backend == "blas" || options.backend == "both";
     const GroupPlan plan         = make_group_plan(options);
