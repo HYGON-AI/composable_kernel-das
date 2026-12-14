@@ -179,20 +179,33 @@ class HcuCodegenTest(unittest.TestCase):
 
     def test_generated_specializations_and_launches(self):
         for target in ('gfx936', 'gfx938'):
+            _, forward = fmha_fwd.get_fwd_blobs([target], '', 4, [64], 'simplified')
+            _, backward_dot, backward, backward_convert = fmha_bwd.get_bwd_blobs(
+                [target], '', 4, 'simplified', [64])
             # Receipt 2 includes main split-KV kernels as well as the combine pass.
             _, append = fmha_fwd_appendkv.get_fwd_appendkv_blobs([target], '', 2, 'simplified', [64])
             split = fmha_fwd_splitkv.get_fwd_splitkv_blobs([target], '', 2, 'simplified', [64])
             combine = fmha_fwd_splitkv.get_fwd_splitkv_combine_blobs([target], '', 2, [64])
             _, paged = fmha_pagedkv_prefill.get_fwd_blobs([target], '', 2, [128], 'simplified')
-            for family, kernels in (('append', append), ('split', split), ('combine', combine), ('paged', paged)):
+            for family, kernels in (
+                ('forward', forward), ('backward', backward),
+                ('backward_dot', backward_dot), ('backward_convert', backward_convert),
+                ('append', append), ('split', split), ('combine', combine), ('paged', paged),
+            ):
                 with self.subTest(target=target, family=family):
                     self.assertTrue(kernels)
                     for kernel in kernels:
-                        source = kernel.template
+                        source = kernel.render() if family == 'forward' else kernel.template
                         self.assertNotIn('ck_tile::gfx9_t', source)
                         self.assertIn(f'defined(__{target}__)', source)
                         self.assertIn(f', {get_hcu_arch_tag(target)}>', source)
-                        self.assertIn('make_kernel<CK_TILE_MAX_THREAD_PER_BLOCK, kBlockPerCu>', source)
+                        launches = [line for line in source.splitlines()
+                                    if 'ck_tile::make_kernel<' in line]
+                        self.assertTrue(launches)
+                        for launch in launches:
+                            self.assertIn(
+                                'make_kernel<CK_TILE_MAX_THREAD_PER_BLOCK, '
+                                f'kBlockPerCu, {get_hcu_arch_tag(target)}>', launch)
                         self.assertTrue(kernel.filename.endswith(f'_{target}.cpp'))
 
 
