@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // Instance name, stable provider key, launch kind, kernel parameters.
 // Keep the entry order and key values for existing public IDs and tuning tables.
 CK_INT8_NT_INSTANCE(LinearTransposedRaw, 0x10003, WASP, RawTransposeM256N256)

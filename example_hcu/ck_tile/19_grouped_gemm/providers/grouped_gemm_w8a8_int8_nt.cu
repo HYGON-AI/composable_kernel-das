@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx936__)
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_dispatch.hpp"
 
@@ -101,7 +102,7 @@ extern "C" int ck_tile_w8a8_int8_nt_probe_private(unsigned instance,
     case Int8NtInstanceKey::name:                                    \
         return probe_nt_k_parallel<rows>(g, m, n, k, uniform, dense_or_contig);
 #define CK_INT8_NT_INSTANCE(name, value, kind, ...) CK_INT8_NT_PROBE_##kind(name, __VA_ARGS__)
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_list.inc"
+#include "instances/w8a8_int8/w8a8_int8_nt_instance_list.inc"
 #undef CK_INT8_NT_INSTANCE
 #undef CK_INT8_NT_PROBE_K_PARALLEL
 #undef CK_INT8_NT_PROBE_PAIRED_WASP

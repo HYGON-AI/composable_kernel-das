@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 #include "ck_tile/core.hpp"
 #include "ck_tile/host/kernel_launch.hpp"

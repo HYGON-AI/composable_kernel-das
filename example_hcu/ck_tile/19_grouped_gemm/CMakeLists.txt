@@ -1,6 +1,7 @@
-include_directories(${CMAKE_CURRENT_LIST_DIR})
 # Copyright (c) 2026 Hygon Info Technologies Ltd.
 # SPDX-License-Identifier: MIT
+
+include_directories(${CMAKE_CURRENT_LIST_DIR})
 
 set(TILE_EXAMPLE_GROUPED_GEMM "tile_example_grouped_gemm")
 message("adding ${TILE_EXAMPLE_GROUPED_GEMM}")

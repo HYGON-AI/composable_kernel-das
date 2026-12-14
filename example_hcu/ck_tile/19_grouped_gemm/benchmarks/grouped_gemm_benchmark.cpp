@@ -11,6 +11,7 @@
 #include "ck_tile/ops/gemm/kernel/gemm_tile_partitioner.hpp"
 #include "ck_tile/ops/gemm/kernel/grouped_gemm_kernel.hpp"
 #include "ck_tile/host.hpp"
+#include "ck_tile/host/reference/reference_gemm.hpp"
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
@@ -253,8 +254,11 @@ BenchOptions parse_options(int argc, char* argv[])
     opts.tuning_miss         = text("tuning-miss", opts.tuning_miss);
     opts.json                = integer("json", opts.json);
 
+    if(opts.validate < 0 || opts.validate > 2)
+        throw std::runtime_error("--validate must be 0 (off), 1 (CPU), or 2 (GPU)");
     if(opts.groups < 1 || opts.m < 1 || opts.n < 1 || opts.k < 1 || opts.warmup < 0 ||
-       opts.repeat < 1 || opts.correctness_repeats < 1 || opts.validation_elements < 0)
+       opts.repeat < 1 || opts.correctness_repeats < (opts.validate == 0 ? 0 : 1) ||
+       opts.validation_elements < 0)
         throw std::runtime_error("invalid dimensions or warmup/repeat options");
     if(opts.backend != "ck")
         throw std::runtime_error("only --backend=ck is currently implemented (blas hook reserved)");
@@ -657,226 +661,32 @@ void emit_tuning_json(const BenchOptions& opts,
               << ",\"redzone_failed\":" << redzone_failed << "}" << std::endl;
 }
 
-#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
-__host__ __device__ uint16_t reference_fp16_rne(float value)
-{
-    const uint32_t bits     = ck_tile::bit_cast<uint32_t>(value);
-    const uint16_t sign     = static_cast<uint16_t>((bits >> 16) & 0x8000u);
-    const unsigned exponent = (bits >> 23) & 0xffu;
-    const unsigned mantissa = bits & 0x7fffffu;
-    if(exponent == 0xffu)
-        return sign | 0x7c00u | (mantissa ? 0x200u | (mantissa >> 13) : 0u);
-    const int e = static_cast<int>(exponent) - 127 + 15;
-    if(e >= 31)
-        return sign | 0x7c00u;
-    if(e <= 0)
-    {
-        if(e < -10)
-            return sign;
-        const unsigned significand = mantissa | 0x800000u;
-        const unsigned shift       = 14 - e;
-        unsigned rounded           = significand >> shift;
-        const unsigned discarded   = significand & ((1u << shift) - 1u);
-        const unsigned halfway     = 1u << (shift - 1u);
-        rounded += discarded > halfway || (discarded == halfway && (rounded & 1u));
-        return sign | static_cast<uint16_t>(rounded);
-    }
-    const unsigned rounded = (mantissa + 0xfffu + ((mantissa >> 13) & 1u)) >> 13;
-    return sign | static_cast<uint16_t>((static_cast<unsigned>(e) << 10) + rounded);
-}
-#endif
-
-#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
-template <typename T>
-__global__ void gpu_ref_w16a16_kernel(const T* a,
-                                      const T* b,
-                                      float* dref,
-                                      size_t a_stride,
-                                      size_t b_stride,
-                                      size_t elements,
-                                      size_t checks,
-                                      int m,
-                                      int n,
-                                      int k,
-                                      bool b_col)
-{
-    const size_t t = blockIdx.x;
-    if(t >= checks)
-        return;
-    const size_t index =
-        checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
-    const size_t mn    = static_cast<size_t>(m) * n;
-    const size_t group = index / mn;
-    const size_t row   = (index / n) % m;
-    const size_t col   = index % n;
-    const T* ag        = a + group * a_stride + row * k;
-    const T* bg        = b + group * b_stride;
-
-    float partial = 0.0f;
-    for(int kk = threadIdx.x; kk < k; kk += blockDim.x)
-    {
-        const float av = ck_tile::type_convert<float>(ag[kk]);
-        const float bv = ck_tile::type_convert<float>(
-            bg[b_col ? col * k + kk : static_cast<size_t>(kk) * n + col]);
-        partial += av * bv;
-    }
-    __shared__ float sdata[256];
-    sdata[threadIdx.x] = partial;
-    __syncthreads();
-    for(unsigned s = blockDim.x >> 1; s > 0; s >>= 1)
-    {
-        if(threadIdx.x < s)
-            sdata[threadIdx.x] += sdata[threadIdx.x + s];
-        __syncthreads();
-    }
-    if(threadIdx.x == 0)
-        dref[t] = sdata[0];
-}
-
-template <typename T>
-__global__ void gpu_check_w16a16_kernel(const uint16_t* c,
-                                        const float* dref,
-                                        unsigned int* d_fail,
-                                        size_t elements,
-                                        size_t checks,
-                                        size_t c_stride,
-                                        size_t guard,
-                                        int m,
-                                        int n)
-{
-    const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if(t >= checks)
-        return;
-    const size_t index =
-        checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
-    const size_t mn    = static_cast<size_t>(m) * n;
-    const size_t group = index / mn;
-    const size_t row   = (index / n) % m;
-    const size_t col   = index % n;
-    const float sum    = dref[t];
-    const float got    = ck_tile::type_convert<float>(
-        ck_tile::bit_cast<T>(c[group * c_stride + guard + row * n + col]));
-    const float tol = fmaxf(1e-2f, fabsf(sum) * 2e-2f);
-    if(fabsf(got - sum) > tol)
-        atomicAdd(d_fail, 1u);
-}
-#endif
-
-#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
-template <typename Output>
-__global__ void gpu_ref_int8_kernel(const signed char* a,
-                                    const signed char* b,
-                                    const float* sa,
-                                    const float* sb,
-                                    uint16_t* dref,
-                                    size_t a_stride,
-                                    size_t b_stride,
-                                    size_t sa_stride,
-                                    size_t sb_stride,
-                                    size_t elements,
-                                    size_t checks,
-                                    int m,
-                                    int n,
-                                    int k,
-                                    bool b_col)
-{
-    const size_t t = blockIdx.x;
-    if(t >= checks)
-        return;
-    const size_t index =
-        checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
-    const size_t mn    = static_cast<size_t>(m) * n;
-    const size_t group = index / mn;
-    const size_t row   = (index / n) % m;
-    const size_t col   = index % n;
-    const signed char* ag = a + group * a_stride + row * k;
-    const signed char* bg = b + group * b_stride;
-
-    int64_t partial = 0;
-    for(int kk = threadIdx.x; kk < k; kk += blockDim.x)
-    {
-        partial += static_cast<int64_t>(ag[kk]) *
-                   static_cast<int64_t>(bg[b_col ? col * k + kk : static_cast<size_t>(kk) * n + col]);
-    }
-    __shared__ int64_t sdata[256];
-    sdata[threadIdx.x] = partial;
-    __syncthreads();
-    for(unsigned s = blockDim.x >> 1; s > 0; s >>= 1)
-    {
-        if(threadIdx.x < s)
-            sdata[threadIdx.x] += sdata[threadIdx.x + s];
-        __syncthreads();
-    }
-    if(threadIdx.x == 0)
-    {
-        const float value = static_cast<float>(static_cast<int32_t>(sdata[0])) *
-                            (sa[group * sa_stride + row] * sb[group * sb_stride + col]);
-        if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
-            dref[t] = ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
-        else
-            dref[t] = reference_fp16_rne(value);
-    }
-}
-
-__global__ void gpu_check_int8_kernel(const uint16_t* c,
-                                      const uint16_t* dref,
-                                      unsigned int* d_fail,
-                                      size_t elements,
-                                      size_t checks,
-                                      size_t c_stride,
-                                      size_t guard,
-                                      int m,
-                                      int n)
-{
-    const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if(t >= checks)
-        return;
-    const size_t index =
-        checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
-    const size_t mn    = static_cast<size_t>(m) * n;
-    const size_t group = index / mn;
-    const size_t row   = (index / n) % m;
-    const size_t col   = index % n;
-    if(c[group * c_stride + guard + row * n + col] != dref[t])
-        atomicAdd(d_fail, 1u);
-}
-#endif
-
-__global__ void gpu_redzone_kernel(uint16_t* c,
-                                   unsigned int* d_rz_fail,
-                                   int groups,
-                                   size_t c_stride,
-                                   size_t guard,
-                                   size_t mn,
-                                   uint16_t sentinel,
-                                   bool reset_only)
-{
-    const int group = blockIdx.x;
-    if(group >= groups || guard == 0)
-        return;
-    uint16_t* base = c + static_cast<size_t>(group) * c_stride;
-    for(size_t i = threadIdx.x; i < guard; i += blockDim.x)
-    {
-        if(reset_only)
-            base[i] = sentinel;
-        else if(base[i] != sentinel)
-            atomicAdd(d_rz_fail, 1u);
-    }
-    for(size_t i = guard + mn + threadIdx.x; i < c_stride; i += blockDim.x)
-    {
-        if(reset_only)
-            base[i] = sentinel;
-        else if(base[i] != sentinel)
-            atomicAdd(d_rz_fail, 1u);
-    }
-}
-
 struct GpuValidateResult
 {
     size_t checked        = 0;
     size_t failed         = 0;
     size_t redzone_failed = 0;
 };
+
+template <class ValidateFn>
+GpuValidateResult validate_selected(const BenchOptions& opts,
+                                   const std::string& dtype,
+                                   const char* reference_backend,
+                                   ValidateFn&& validate)
+{
+    GpuValidateResult result{};
+    for(int rep = 0; rep < opts.correctness_repeats; ++rep)
+    {
+        result = validate(rep);
+        std::cout << "ACCURACY backend=ck_" << dtype << "_" << reference_backend
+                  << " repeat=" << rep << " checked=" << result.checked
+                  << " failed=" << result.failed
+                  << " redzone_failed=" << result.redzone_failed << std::endl;
+        if(result.failed || result.redzone_failed)
+            throw std::runtime_error(std::string(reference_backend) + " reference correctness failure");
+    }
+    return result;
+}
 
 template <class ProbeFn, class SetupCandidateFn, class LaunchGemmFn, class LaunchCkFn, class ValidateFn>
 void run_instance_ids_batch(const BenchOptions& opts,
@@ -924,7 +734,7 @@ void run_instance_ids_batch(const BenchOptions& opts,
                                   << "\",\"checked\":" << vr.checked
                                   << ",\"failed\":" << vr.failed
                                   << ",\"redzone_failed\":" << vr.redzone_failed
-                                  << ",\"reason\":\"gpu_ref correctness failure\"}" << std::endl;
+                                  << ",\"reason\":\"reference correctness failure\"}" << std::endl;
                     }
                     continue;
                 }
@@ -1169,108 +979,8 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
         std::cout << "CONTRACT negative_tests=1 result=PASS" << std::endl;
     }
 
-    if(!opts.instance_ids.empty())
-    {
-        const size_t checks = opts.validation_elements == 0
-                                  ? elements
-                                  : std::min(elements, static_cast<size_t>(opts.validation_elements));
-        ck_tile::DeviceMem dref(opts.validate && checks > 0 ? checks * sizeof(float) : 16);
-        ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
-        const bool b_col = (layout_v1 == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1);
-        if(opts.validate && checks > 0)
-        {
-            gpu_ref_w16a16_kernel<T><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
-                static_cast<const T*>(da.GetDeviceBuffer()),
-                static_cast<const T*>(db.GetDeviceBuffer()),
-                static_cast<float*>(dref.GetDeviceBuffer()),
-                a_stride,
-                b_stride,
-                elements,
-                checks,
-                m,
-                n,
-                k,
-                b_col);
-            hip_check(hipGetLastError());
-            hip_check(hipStreamSynchronize(stream.value));
-        }
-        auto validate_fn = [&]() -> GpuValidateResult {
-            GpuValidateResult vr{};
-            if(!opts.validate)
-                return vr;
-            if(guard > 0)
-            {
-                gpu_redzone_kernel<<<g, 256, 0, stream.value>>>(
-                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
-                    nullptr,
-                    g,
-                    c_stride,
-                    guard,
-                    static_cast<size_t>(m) * n,
-                    sentinel,
-                    true);
-                hip_check(hipGetLastError());
-            }
-            launch_ck();
-            unsigned int counts[2] = {0, 0};
-            hip_check(hipMemsetAsync(dfail.GetDeviceBuffer(), 0, sizeof(counts), stream.value));
-            if(checks > 0)
-            {
-                const unsigned grid = static_cast<unsigned>((checks + 255) / 256);
-                gpu_check_w16a16_kernel<T><<<grid, 256, 0, stream.value>>>(
-                    static_cast<const uint16_t*>(dc.GetDeviceBuffer()),
-                    static_cast<const float*>(dref.GetDeviceBuffer()),
-                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()),
-                    elements,
-                    checks,
-                    c_stride,
-                    guard,
-                    m,
-                    n);
-                hip_check(hipGetLastError());
-            }
-            if(guard > 0)
-            {
-                gpu_redzone_kernel<<<g, 256, 0, stream.value>>>(
-                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
-                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()) + 1,
-                    g,
-                    c_stride,
-                    guard,
-                    static_cast<size_t>(m) * n,
-                    sentinel,
-                    false);
-                hip_check(hipGetLastError());
-            }
-            hip_check(hipStreamSynchronize(stream.value));
-            dfail.FromDevice(counts);
-            vr.checked        = checks;
-            vr.failed         = counts[0];
-            vr.redzone_failed = counts[1];
-            return vr;
-        };
-        run_instance_ids_batch(
-            opts,
-            stream.value,
-            probe_v1,
-            [&](const ResolvedPlan& cp) {
-                plan                        = cp;
-                launch.expected_instance_id = cp.instance_id;
-                captured_sel_name           = true;
-            },
-            launch_gemm,
-            launch_ck,
-            validate_fn);
-        std::cout << "SUMMARY result=PASS" << std::endl;
-        return 0;
-    }
-
-    run_capture_check(opts, stream.value, launch_gemm);
-
-    size_t last_checked = 0, last_failed = 0, last_guard_failed = 0;
     const bool b_col = (layout_v1 == CK_TILE_HCU_GROUPED_GEMM_LAYOUT_NT_V1);
-    for(int rep = 0; opts.validate && rep < opts.correctness_repeats; ++rep)
-    {
+    auto validate_cpu = [&](int rep) -> GpuValidateResult {
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
@@ -1299,7 +1009,7 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
             const float got = ck_tile::type_convert<float>(
                 ck_tile::bit_cast<T>(c[group * c_stride + guard + row * n + col]));
             const float tol = std::max(1e-2f, std::abs(sum) * 2e-2f);
-            failed += std::abs(got - sum) > tol;
+            failed += !(std::abs(got - sum) <= tol);
             ++checked;
         }
         size_t guard_failed = 0;
@@ -1313,18 +1023,121 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
                     guard_failed += c[group * c_stride + i] != sentinel;
             }
         }
-        last_checked      = checked;
-        last_failed       = failed;
-        last_guard_failed = guard_failed;
-        std::cout << "ACCURACY backend=ck_" << dtype_str << "_cpu repeat=" << rep
-                  << " checked=" << checked << " failed=" << failed
-                  << " redzone_failed=" << guard_failed << std::endl;
-        if(failed || guard_failed)
-            throw std::runtime_error(dtype_str + " correctness failure");
+        return {checked, failed, guard_failed};
+    };
+
+    GpuValidateResult validated{};
+    const bool batch = !opts.instance_ids.empty();
+    if(!batch)
+        run_capture_check(opts, stream.value, launch_gemm);
+
+    if(batch || opts.validate == 2)
+    {
+        const size_t checks = opts.validation_elements == 0
+                                  ? elements
+                                  : std::min(elements, static_cast<size_t>(opts.validation_elements));
+        ck_tile::DeviceMem dref(opts.validate == 2 && checks > 0 ? checks * sizeof(float) : 16);
+        ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
+        auto prepare_gpu_reference = [&] {
+            if(opts.validate != 2 || checks == 0)
+                return;
+            ck_tile::grouped_gemm_reference::gpu_ref_w16a16_kernel<T><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
+                static_cast<const T*>(da.GetDeviceBuffer()),
+                static_cast<const T*>(db.GetDeviceBuffer()),
+                static_cast<float*>(dref.GetDeviceBuffer()),
+                a_stride,
+                b_stride,
+                elements,
+                checks,
+                m,
+                n,
+                k,
+                b_col);
+            hip_check(hipGetLastError());
+            hip_check(hipStreamSynchronize(stream.value));
+        };
+        auto validate_gpu = [&]() -> GpuValidateResult {
+            GpuValidateResult vr{};
+            if(guard > 0)
+            {
+                ck_tile::grouped_gemm_reference::gpu_redzone_kernel<><<<g, 256, 0, stream.value>>>(
+                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
+                    nullptr,
+                    g,
+                    c_stride,
+                    guard,
+                    static_cast<size_t>(m) * n,
+                    sentinel,
+                    true);
+                hip_check(hipGetLastError());
+            }
+            launch_ck();
+            unsigned int counts[2] = {0, 0};
+            hip_check(hipMemsetAsync(dfail.GetDeviceBuffer(), 0, sizeof(counts), stream.value));
+            if(checks > 0)
+            {
+                const unsigned grid = static_cast<unsigned>((checks + 255) / 256);
+                ck_tile::grouped_gemm_reference::gpu_check_w16a16_kernel<T><<<grid, 256, 0, stream.value>>>(
+                    static_cast<const uint16_t*>(dc.GetDeviceBuffer()),
+                    static_cast<const float*>(dref.GetDeviceBuffer()),
+                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()),
+                    elements,
+                    checks,
+                    c_stride,
+                    guard,
+                    m,
+                    n);
+                hip_check(hipGetLastError());
+            }
+            if(guard > 0)
+            {
+                ck_tile::grouped_gemm_reference::gpu_redzone_kernel<><<<g, 256, 0, stream.value>>>(
+                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
+                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()) + 1,
+                    g,
+                    c_stride,
+                    guard,
+                    static_cast<size_t>(m) * n,
+                    sentinel,
+                    false);
+                hip_check(hipGetLastError());
+            }
+            hip_check(hipStreamSynchronize(stream.value));
+            dfail.FromDevice(counts);
+            vr.checked        = checks;
+            vr.failed         = counts[0];
+            vr.redzone_failed = counts[1];
+            return vr;
+        };
+        if(batch)
+        {
+            prepare_gpu_reference();
+            run_instance_ids_batch(
+                opts,
+                stream.value,
+                probe_v1,
+                [&](const ResolvedPlan& cp) {
+                    plan                        = cp;
+                    launch.expected_instance_id = cp.instance_id;
+                    captured_sel_name           = true;
+                },
+                launch_gemm,
+                launch_ck,
+                [&] { return opts.validate == 1 ? validate_cpu(0) : validate_gpu(); });
+            std::cout << "SUMMARY result=PASS" << std::endl;
+            return 0;
+        }
+        validated = validate_selected(opts, dtype_str, "gpu", [&](int rep) {
+            fill(rep);
+            prepare_gpu_reference();
+            return validate_gpu();
+        });
     }
+    else if(opts.validate == 1)
+        validated = validate_selected(opts, dtype_str, "cpu", validate_cpu);
 
     const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);
-    emit_tuning_json(opts, plan, perf, last_checked, last_failed, last_guard_failed);
+    emit_tuning_json(opts, plan, perf, validated.checked, validated.failed, validated.redzone_failed);
     std::cout << "SUMMARY result=PASS" << std::endl;
     return 0;
 }
@@ -1597,109 +1410,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
                   << " result=PASS" << std::endl;
     }
 
-    if(!opts.instance_ids.empty())
-    {
-        const size_t checks = opts.validation_elements == 0
-                                  ? elements
-                                  : std::min(elements, static_cast<size_t>(opts.validation_elements));
-        ck_tile::DeviceMem dref(opts.validate && checks > 0 ? checks * sizeof(uint16_t) : 16);
-        ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
-        if(opts.validate && checks > 0)
-        {
-            gpu_ref_int8_kernel<Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
-                static_cast<const signed char*>(da.GetDeviceBuffer()),
-                static_cast<const signed char*>(db.GetDeviceBuffer()),
-                static_cast<const float*>(dsa.GetDeviceBuffer()),
-                static_cast<const float*>(dsb.GetDeviceBuffer()),
-                static_cast<uint16_t*>(dref.GetDeviceBuffer()),
-                a_stride,
-                b_stride,
-                sa_stride,
-                sb_stride,
-                elements,
-                checks,
-                m,
-                n,
-                k,
-                false);
-            hip_check(hipGetLastError());
-            hip_check(hipStreamSynchronize(stream.value));
-        }
-        auto validate_fn = [&]() -> GpuValidateResult {
-            GpuValidateResult vr{};
-            if(!opts.validate)
-                return vr;
-            if(guard > 0)
-            {
-                gpu_redzone_kernel<<<g, 256, 0, stream.value>>>(
-                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
-                    nullptr,
-                    g,
-                    c_stride,
-                    guard,
-                    static_cast<size_t>(m) * n,
-                    sentinel,
-                    true);
-                hip_check(hipGetLastError());
-            }
-            launch_ck();
-            unsigned int counts[2] = {0, 0};
-            hip_check(hipMemsetAsync(dfail.GetDeviceBuffer(), 0, sizeof(counts), stream.value));
-            if(checks > 0)
-            {
-                const unsigned grid = static_cast<unsigned>((checks + 255) / 256);
-                gpu_check_int8_kernel<<<grid, 256, 0, stream.value>>>(
-                    static_cast<const uint16_t*>(dc.GetDeviceBuffer()),
-                    static_cast<const uint16_t*>(dref.GetDeviceBuffer()),
-                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()),
-                    elements,
-                    checks,
-                    c_stride,
-                    guard,
-                    m,
-                    n);
-                hip_check(hipGetLastError());
-            }
-            if(guard > 0)
-            {
-                gpu_redzone_kernel<<<g, 256, 0, stream.value>>>(
-                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
-                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()) + 1,
-                    g,
-                    c_stride,
-                    guard,
-                    static_cast<size_t>(m) * n,
-                    sentinel,
-                    false);
-                hip_check(hipGetLastError());
-            }
-            hip_check(hipStreamSynchronize(stream.value));
-            dfail.FromDevice(counts);
-            vr.checked        = checks;
-            vr.failed         = counts[0];
-            vr.redzone_failed = counts[1];
-            return vr;
-        };
-        run_instance_ids_batch(
-            opts,
-            stream.value,
-            probe_v2,
-            [&](const ResolvedPlan& cp) {
-                plan                        = cp;
-                launch.expected_instance_id = cp.instance_id;
-            },
-            launch_gemm,
-            launch_ck,
-            validate_fn);
-        std::cout << "SUMMARY result=PASS" << std::endl;
-        return 0;
-    }
-
-    run_capture_check(opts, stream.value, launch_gemm);
-
-    size_t last_checked = 0, last_failed = 0, last_guard_failed = 0;
-    for(int rep = 0; opts.validate && rep < opts.correctness_repeats; ++rep)
-    {
+    auto validate_cpu = [&](int rep) -> GpuValidateResult {
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
@@ -1727,7 +1438,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
                 if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
                     return ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
                 else
-                    return reference_fp16_rne(value);
+                    return ck_tile::grouped_gemm_reference::reference_fp16_rne(value);
             }();
             failed += c[group * c_stride + guard + row * n + col] != expected;
             ++checked;
@@ -1743,17 +1454,124 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
                     guard_failed += c[group * c_stride + i] != sentinel;
             }
         }
-        last_checked      = checked;
-        last_failed       = failed;
-        last_guard_failed = guard_failed;
-        std::cout << "ACCURACY backend=ck_scaled_cpu repeat=" << rep << " checked=" << checked
-                  << " failed=" << failed << " redzone_failed=" << guard_failed << std::endl;
-        if(failed || guard_failed)
-            throw std::runtime_error("scaled INT8 correctness failure");
+        return {checked, failed, guard_failed};
+    };
+
+    GpuValidateResult validated{};
+    const bool batch = !opts.instance_ids.empty();
+    if(!batch)
+        run_capture_check(opts, stream.value, launch_gemm);
+
+    if(batch || opts.validate == 2)
+    {
+        const size_t checks = opts.validation_elements == 0
+                                  ? elements
+                                  : std::min(elements, static_cast<size_t>(opts.validation_elements));
+        ck_tile::DeviceMem dref(opts.validate == 2 && checks > 0 ? checks * sizeof(uint16_t) : 16);
+        ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
+        auto prepare_gpu_reference = [&] {
+            if(opts.validate != 2 || checks == 0)
+                return;
+            ck_tile::grouped_gemm_reference::gpu_ref_int8_kernel<Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
+                static_cast<const signed char*>(da.GetDeviceBuffer()),
+                static_cast<const signed char*>(db.GetDeviceBuffer()),
+                static_cast<const float*>(dsa.GetDeviceBuffer()),
+                static_cast<const float*>(dsb.GetDeviceBuffer()),
+                static_cast<uint16_t*>(dref.GetDeviceBuffer()),
+                a_stride,
+                b_stride,
+                sa_stride,
+                sb_stride,
+                elements,
+                checks,
+                m,
+                n,
+                k,
+                false);
+            hip_check(hipGetLastError());
+            hip_check(hipStreamSynchronize(stream.value));
+        };
+        auto validate_gpu = [&]() -> GpuValidateResult {
+            GpuValidateResult vr{};
+            if(guard > 0)
+            {
+                ck_tile::grouped_gemm_reference::gpu_redzone_kernel<><<<g, 256, 0, stream.value>>>(
+                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
+                    nullptr,
+                    g,
+                    c_stride,
+                    guard,
+                    static_cast<size_t>(m) * n,
+                    sentinel,
+                    true);
+                hip_check(hipGetLastError());
+            }
+            launch_ck();
+            unsigned int counts[2] = {0, 0};
+            hip_check(hipMemsetAsync(dfail.GetDeviceBuffer(), 0, sizeof(counts), stream.value));
+            if(checks > 0)
+            {
+                const unsigned grid = static_cast<unsigned>((checks + 255) / 256);
+                ck_tile::grouped_gemm_reference::gpu_check_int8_kernel<><<<grid, 256, 0, stream.value>>>(
+                    static_cast<const uint16_t*>(dc.GetDeviceBuffer()),
+                    static_cast<const uint16_t*>(dref.GetDeviceBuffer()),
+                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()),
+                    elements,
+                    checks,
+                    c_stride,
+                    guard,
+                    m,
+                    n);
+                hip_check(hipGetLastError());
+            }
+            if(guard > 0)
+            {
+                ck_tile::grouped_gemm_reference::gpu_redzone_kernel<><<<g, 256, 0, stream.value>>>(
+                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
+                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()) + 1,
+                    g,
+                    c_stride,
+                    guard,
+                    static_cast<size_t>(m) * n,
+                    sentinel,
+                    false);
+                hip_check(hipGetLastError());
+            }
+            hip_check(hipStreamSynchronize(stream.value));
+            dfail.FromDevice(counts);
+            vr.checked        = checks;
+            vr.failed         = counts[0];
+            vr.redzone_failed = counts[1];
+            return vr;
+        };
+        if(batch)
+        {
+            prepare_gpu_reference();
+            run_instance_ids_batch(
+                opts,
+                stream.value,
+                probe_v2,
+                [&](const ResolvedPlan& cp) {
+                    plan                        = cp;
+                    launch.expected_instance_id = cp.instance_id;
+                },
+                launch_gemm,
+                launch_ck,
+                [&] { return opts.validate == 1 ? validate_cpu(0) : validate_gpu(); });
+            std::cout << "SUMMARY result=PASS" << std::endl;
+            return 0;
+        }
+        validated = validate_selected(opts, "int8_nn", "gpu", [&](int rep) {
+            fill(rep);
+            prepare_gpu_reference();
+            return validate_gpu();
+        });
     }
+    else if(opts.validate == 1)
+        validated = validate_selected(opts, "int8_nn", "cpu", validate_cpu);
 
     const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);
-    emit_tuning_json(opts, plan, perf, last_checked, last_failed, last_guard_failed);
+    emit_tuning_json(opts, plan, perf, validated.checked, validated.failed, validated.redzone_failed);
     std::cout << "SUMMARY result=PASS" << std::endl;
     return 0;
 }
@@ -2021,113 +1839,8 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
         std::cout << "CONTRACT negative_tests=1 result=PASS" << std::endl;
     }
 
-    if(!opts.instance_ids.empty())
-    {
-        const size_t elements = static_cast<size_t>(g) * m * n;
-        const size_t checks = opts.validation_elements == 0
-                                  ? elements
-                                  : std::min(elements, static_cast<size_t>(opts.validation_elements));
-        ck_tile::DeviceMem dref(opts.validate && checks > 0 ? checks * sizeof(uint16_t) : 16);
-        ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
-        if(opts.validate && checks > 0)
-        {
-            gpu_ref_int8_kernel<Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
-                static_cast<const signed char*>(da.GetDeviceBuffer()),
-                static_cast<const signed char*>(db.GetDeviceBuffer()),
-                static_cast<const float*>(dsa.GetDeviceBuffer()),
-                static_cast<const float*>(dsb.GetDeviceBuffer()),
-                static_cast<uint16_t*>(dref.GetDeviceBuffer()),
-                a_stride,
-                b_stride,
-                sa_stride,
-                sb_stride,
-                elements,
-                checks,
-                m,
-                n,
-                k,
-                true);
-            hip_check(hipGetLastError());
-            hip_check(hipStreamSynchronize(stream.value));
-        }
-        auto validate_fn = [&]() -> GpuValidateResult {
-            GpuValidateResult vr{};
-            if(!opts.validate)
-                return vr;
-            if(guard > 0)
-            {
-                gpu_redzone_kernel<<<g, 256, 0, stream.value>>>(
-                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
-                    nullptr,
-                    g,
-                    c_stride,
-                    guard,
-                    static_cast<size_t>(m) * n,
-                    sentinel,
-                    true);
-                hip_check(hipGetLastError());
-            }
-            launch_ck();
-            unsigned int counts[2] = {0, 0};
-            hip_check(hipMemsetAsync(dfail.GetDeviceBuffer(), 0, sizeof(counts), stream.value));
-            if(checks > 0)
-            {
-                const unsigned grid = static_cast<unsigned>((checks + 255) / 256);
-                gpu_check_int8_kernel<<<grid, 256, 0, stream.value>>>(
-                    static_cast<const uint16_t*>(dc.GetDeviceBuffer()),
-                    static_cast<const uint16_t*>(dref.GetDeviceBuffer()),
-                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()),
-                    elements,
-                    checks,
-                    c_stride,
-                    guard,
-                    m,
-                    n);
-                hip_check(hipGetLastError());
-            }
-            if(guard > 0)
-            {
-                gpu_redzone_kernel<<<g, 256, 0, stream.value>>>(
-                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
-                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()) + 1,
-                    g,
-                    c_stride,
-                    guard,
-                    static_cast<size_t>(m) * n,
-                    sentinel,
-                    false);
-                hip_check(hipGetLastError());
-            }
-            hip_check(hipStreamSynchronize(stream.value));
-            dfail.FromDevice(counts);
-            vr.checked        = checks;
-            vr.failed         = counts[0];
-            vr.redzone_failed = counts[1];
-            return vr;
-        };
-        run_instance_ids_batch(
-            opts,
-            stream.value,
-            probe_ext,
-            [&](const ResolvedPlan& cp) {
-                plan                        = cp;
-                launch.expected_instance_id = cp.instance_id;
-                launch.workspace_bytes      = cp.workspace_bytes;
-                launch.workspace = cp.workspace_bytes > 0 ? dworkspace.GetDeviceBuffer() : nullptr;
-            },
-            launch_gemm,
-            launch_ck,
-            validate_fn);
-        std::cout << "SUMMARY result=PASS" << std::endl;
-        return 0;
-    }
-
-    run_capture_check(opts, stream.value, launch_gemm);
-
-    size_t last_checked = 0, last_failed = 0, last_guard_failed = 0;
     const size_t elements = static_cast<size_t>(g) * m * n;
-    for(int rep = 0; opts.validate && rep < opts.correctness_repeats; ++rep)
-    {
+    auto validate_cpu = [&](int rep) -> GpuValidateResult {
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
@@ -2155,7 +1868,7 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
                 if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
                     return ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
                 else
-                    return reference_fp16_rne(value);
+                    return ck_tile::grouped_gemm_reference::reference_fp16_rne(value);
             }();
             failed += c[group * c_stride + guard + row * n + col] != expected;
             ++checked;
@@ -2171,17 +1884,126 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
                     guard_failed += c[group * c_stride + i] != sentinel;
             }
         }
-        last_checked      = checked;
-        last_failed       = failed;
-        last_guard_failed = guard_failed;
-        std::cout << "ACCURACY backend=ck_scaled_cpu repeat=" << rep << " checked=" << checked
-                  << " failed=" << failed << " redzone_failed=" << guard_failed << std::endl;
-        if(failed || guard_failed)
-            throw std::runtime_error("scaled INT8 NT correctness failure");
+        return {checked, failed, guard_failed};
+    };
+
+    GpuValidateResult validated{};
+    const bool batch = !opts.instance_ids.empty();
+    if(!batch)
+        run_capture_check(opts, stream.value, launch_gemm);
+
+    if(batch || opts.validate == 2)
+    {
+        const size_t checks = opts.validation_elements == 0
+                                  ? elements
+                                  : std::min(elements, static_cast<size_t>(opts.validation_elements));
+        ck_tile::DeviceMem dref(opts.validate == 2 && checks > 0 ? checks * sizeof(uint16_t) : 16);
+        ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
+        auto prepare_gpu_reference = [&] {
+            if(opts.validate != 2 || checks == 0)
+                return;
+            ck_tile::grouped_gemm_reference::gpu_ref_int8_kernel<Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
+                static_cast<const signed char*>(da.GetDeviceBuffer()),
+                static_cast<const signed char*>(db.GetDeviceBuffer()),
+                static_cast<const float*>(dsa.GetDeviceBuffer()),
+                static_cast<const float*>(dsb.GetDeviceBuffer()),
+                static_cast<uint16_t*>(dref.GetDeviceBuffer()),
+                a_stride,
+                b_stride,
+                sa_stride,
+                sb_stride,
+                elements,
+                checks,
+                m,
+                n,
+                k,
+                true);
+            hip_check(hipGetLastError());
+            hip_check(hipStreamSynchronize(stream.value));
+        };
+        auto validate_gpu = [&]() -> GpuValidateResult {
+            GpuValidateResult vr{};
+            if(guard > 0)
+            {
+                ck_tile::grouped_gemm_reference::gpu_redzone_kernel<><<<g, 256, 0, stream.value>>>(
+                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
+                    nullptr,
+                    g,
+                    c_stride,
+                    guard,
+                    static_cast<size_t>(m) * n,
+                    sentinel,
+                    true);
+                hip_check(hipGetLastError());
+            }
+            launch_ck();
+            unsigned int counts[2] = {0, 0};
+            hip_check(hipMemsetAsync(dfail.GetDeviceBuffer(), 0, sizeof(counts), stream.value));
+            if(checks > 0)
+            {
+                const unsigned grid = static_cast<unsigned>((checks + 255) / 256);
+                ck_tile::grouped_gemm_reference::gpu_check_int8_kernel<><<<grid, 256, 0, stream.value>>>(
+                    static_cast<const uint16_t*>(dc.GetDeviceBuffer()),
+                    static_cast<const uint16_t*>(dref.GetDeviceBuffer()),
+                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()),
+                    elements,
+                    checks,
+                    c_stride,
+                    guard,
+                    m,
+                    n);
+                hip_check(hipGetLastError());
+            }
+            if(guard > 0)
+            {
+                ck_tile::grouped_gemm_reference::gpu_redzone_kernel<><<<g, 256, 0, stream.value>>>(
+                    static_cast<uint16_t*>(dc.GetDeviceBuffer()),
+                    static_cast<unsigned int*>(dfail.GetDeviceBuffer()) + 1,
+                    g,
+                    c_stride,
+                    guard,
+                    static_cast<size_t>(m) * n,
+                    sentinel,
+                    false);
+                hip_check(hipGetLastError());
+            }
+            hip_check(hipStreamSynchronize(stream.value));
+            dfail.FromDevice(counts);
+            vr.checked        = checks;
+            vr.failed         = counts[0];
+            vr.redzone_failed = counts[1];
+            return vr;
+        };
+        if(batch)
+        {
+            prepare_gpu_reference();
+            run_instance_ids_batch(
+                opts,
+                stream.value,
+                probe_ext,
+                [&](const ResolvedPlan& cp) {
+                    plan                        = cp;
+                    launch.expected_instance_id = cp.instance_id;
+                    launch.workspace_bytes      = cp.workspace_bytes;
+                    launch.workspace = cp.workspace_bytes > 0 ? dworkspace.GetDeviceBuffer() : nullptr;
+                },
+                launch_gemm,
+                launch_ck,
+                [&] { return opts.validate == 1 ? validate_cpu(0) : validate_gpu(); });
+            std::cout << "SUMMARY result=PASS" << std::endl;
+            return 0;
+        }
+        validated = validate_selected(opts, "int8_nt", "gpu", [&](int rep) {
+            fill(rep);
+            prepare_gpu_reference();
+            return validate_gpu();
+        });
     }
+    else if(opts.validate == 1)
+        validated = validate_selected(opts, "int8_nt", "cpu", validate_cpu);
 
     const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);
-    emit_tuning_json(opts, plan, perf, last_checked, last_failed, last_guard_failed);
+    emit_tuning_json(opts, plan, perf, validated.checked, validated.failed, validated.redzone_failed);
     std::cout << "SUMMARY result=PASS" << std::endl;
     return 0;
 }

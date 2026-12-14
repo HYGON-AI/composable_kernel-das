@@ -396,16 +396,18 @@ cmake --build . --target tile_example_grouped_gemm_device_args_query_test tile_e
 
 ### 3. 1191 Case 四类型批量脚本测试
 
+统一 Benchmark 和批量脚本的 `--validate` 支持 `0`（关闭）、`1`（CPU）、`2`（GPU）。批量脚本默认 `2`。
+
 在仓库根目录使用 [tests/run_1191_all_modes.py](tests/run_1191_all_modes.py) 基于 [tuning/shapes_1191.csv](tuning/shapes_1191.csv) 批量测试全部 1191 个 shape 的四种类型（`bf16_nn`、`bf16_nt`、`int8_nn`、`int8_nt`）：
 
 ```bash
-# 全量 1191 × 4 性能测试（默认 GPU 5，关闭逐条 CPU 校验以加快速度）
+# 全量 1191 × 4 性能测试（GPU 5，本例关闭校验）
 python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py \
   --gpu=5 --validate=0 --out-dir=./grouped_gemm_1191_run
 
 # 只测指定类型或指定 case 子集并开启正确性校验
 python3 example_hcu/ck_tile/19_grouped_gemm/tests/run_1191_all_modes.py \
-  --gpu=5 --modes=bf16_nn,int8_nn --case-ids=1-10,620 --validate=1 --out-dir=./grouped_gemm_check
+  --gpu=5 --modes=bf16_nn,int8_nn --case-ids=1-10,620 --validate=2 --out-dir=./grouped_gemm_check
 ```
 
 脚本会在 `--out-dir` 下生成：

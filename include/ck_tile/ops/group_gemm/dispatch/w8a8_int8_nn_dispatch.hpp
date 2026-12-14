@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 
 #include <cstdint>
@@ -18,7 +19,7 @@ namespace ck_tile {
 enum class Int8NNInstanceId : int
 {
 #define CK_TILE_INT8_NN_INSTANCE(Symbol, Id, Name, ...) Symbol = Id,
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_instances.inc"
+#include "instances/w8a8_int8/w8a8_int8_nn_instances.inc"
 #undef CK_TILE_INT8_NN_INSTANCE
 };
 
@@ -30,7 +31,7 @@ struct Int8NNInstance
 
 inline constexpr Int8NNInstance int8_nn_instances[] = {
 #define CK_TILE_INT8_NN_INSTANCE(Symbol, Id, Name, ...) {Int8NNInstanceId::Symbol, Name},
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_instances.inc"
+#include "instances/w8a8_int8/w8a8_int8_nn_instances.inc"
 #undef CK_TILE_INT8_NN_INSTANCE
 };
 
@@ -283,7 +284,7 @@ inline float launch_int8_nn_instance(Int8NNInstanceId id, const Args& args, cons
     {
 #define CK_TILE_INT8_NN_INSTANCE(Symbol, Id, Name, ...) \
     case Int8NNInstanceId::Symbol: { __VA_ARGS__ }
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_instances.inc"
+#include "instances/w8a8_int8/w8a8_int8_nn_instances.inc"
 #undef CK_TILE_INT8_NN_INSTANCE
     }
     return launch_int8_nn_mmac<OutDataType>(args, s);

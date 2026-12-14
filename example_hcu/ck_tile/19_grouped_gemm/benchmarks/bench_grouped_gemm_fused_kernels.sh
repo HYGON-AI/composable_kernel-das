@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
 # Reproduce the NT/NN/TN commands recorded in grouped_gemm_fused_kernels_perf.md.
 #
 # This script runs the four columns sequentially on one HCU:

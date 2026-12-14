@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 #include "ck_tile/ops/group_gemm/pipeline/w8a8_int8_nt_problem.hpp"
 #include "ck_tile/ops/group_gemm/epilogue/w8a8_int8_nt_epilogue.hpp"

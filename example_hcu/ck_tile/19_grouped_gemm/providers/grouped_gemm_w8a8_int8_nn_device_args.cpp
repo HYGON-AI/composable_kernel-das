@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // CK-owned INT8 NN device-argument provider. No host descriptor staging.
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_dispatch.hpp"
 #include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nn_dispatch.hpp"

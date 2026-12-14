@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
 """Batch runner for all 1191 grouped GEMM shapes across bf16/int8 x NN/NT."""
 
 from __future__ import annotations
@@ -128,7 +131,8 @@ def main() -> int:
     parser.add_argument("--bench-bin", default=None, help="Path to tile_example_grouped_gemm_benchmark")
     parser.add_argument("--modes", default="bf16_nn,bf16_nt,int8_nn,int8_nt", help="Comma-separated modes")
     parser.add_argument("--gpu", default="5", help="HIP_VISIBLE_DEVICES value (default: 5)")
-    parser.add_argument("--validate", type=int, default=0, choices=[0, 1], help="Enable CPU reference check")
+    parser.add_argument("--validate", type=int, default=2, choices=[0, 1, 2],
+                        help="Reference check: 0=off, 1=CPU, 2=GPU (default)")
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations")
     parser.add_argument("--repeat", type=int, default=20, help="Timing repeat iterations")
     parser.add_argument("--case-ids", default=None, help="Optional subset, e.g. 1-10,620")

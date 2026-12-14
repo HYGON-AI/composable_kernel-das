@@ -4,6 +4,6 @@
 // lengths）或 2048（common）、N/K>=2048、N%256==0、K%64==0 时选择
 // 通用大分块实例；其余已编译入口只用于 ABI 完整性或显式调用。
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// SPDX: SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 #define CK_TILE_GROUPED_GEMM_DEVICE_ARGS_ONLY
 #include "instances/common/grouped_gemm_gfx936_fp16.cpp"

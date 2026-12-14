@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // Instance ID, legacy trace name and the corresponding launcher.
 // Numeric IDs are stable; retired IDs remain reserved.
 CK_TILE_INT8_NN_INSTANCE(fallback, 0, "invalid",

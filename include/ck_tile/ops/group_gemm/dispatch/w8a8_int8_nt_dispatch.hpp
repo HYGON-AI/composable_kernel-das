@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 
 #include "ck_tile/ops/gemm/grouped_gemm_device_args.h"
@@ -34,7 +35,7 @@ int dispatch_w8a8_int8_nt_instance(unsigned instance,
     case Int8NtInstanceKey::name:                                       \
         return launch_w8a8_int8_nt_k_parallel<BF, rows>(args, scales, g, n, stream);
 #define CK_INT8_NT_INSTANCE(name, value, kind, ...) CK_INT8_NT_LAUNCH_##kind(name, __VA_ARGS__)
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_list.inc"
+#include "instances/w8a8_int8/w8a8_int8_nt_instance_list.inc"
 #undef CK_INT8_NT_INSTANCE
 #undef CK_INT8_NT_LAUNCH_K_PARALLEL
 #undef CK_INT8_NT_LAUNCH_PAIRED_WASP

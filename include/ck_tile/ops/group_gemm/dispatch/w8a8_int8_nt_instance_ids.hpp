@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 
 #include <cstdint>
@@ -9,7 +10,7 @@ enum class Int8NtInstanceKey : std::uint32_t
 {
     none = 0,
 #define CK_INT8_NT_INSTANCE(name, value, kind, ...) name = value,
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_list.inc"
+#include "instances/w8a8_int8/w8a8_int8_nt_instance_list.inc"
 #undef CK_INT8_NT_INSTANCE
 };
 
@@ -38,7 +39,7 @@ constexpr const char* int8_nt_instance_name(Int8NtInstanceKey key)
     switch(key)
     {
 #define CK_INT8_NT_INSTANCE(name, value, kind, ...) case Int8NtInstanceKey::name: return #name;
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_list.inc"
+#include "instances/w8a8_int8/w8a8_int8_nt_instance_list.inc"
 #undef CK_INT8_NT_INSTANCE
     case Int8NtInstanceKey::none:
     default: return nullptr;
@@ -47,7 +48,7 @@ constexpr const char* int8_nt_instance_name(Int8NtInstanceKey key)
 
 constexpr Int8NtInstanceKey int8_nt_instance_keys[] = {
 #define CK_INT8_NT_INSTANCE(name, value, kind, ...) Int8NtInstanceKey::name,
-#include "ck_tile/ops/group_gemm/dispatch/w8a8_int8_nt_instance_list.inc"
+#include "instances/w8a8_int8/w8a8_int8_nt_instance_list.inc"
 #undef CK_INT8_NT_INSTANCE
 };
 
