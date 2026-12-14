@@ -440,7 +440,7 @@ struct GemmConfigComputeV3RegPrefetch256 : public GemmConfigBase
 // Explicitly selected gfx936 BF16 NT warp-specialized path. The tile warp grid
 // describes the eight consumer waves; the Wasp pipeline contributes four
 // producer waves to the 12-wave workgroup.
-template <typename PrecType>
+template <typename PrecType, bool UsePersistentTiles = false, bool UseFullTileRoutes = true>
 struct GemmConfigWasp256 : public GemmConfigBase
 {
     static_assert(std::is_same_v<PrecType, ck_tile::bf16_t>,
@@ -462,6 +462,8 @@ struct GemmConfigWasp256 : public GemmConfigBase
     static constexpr bool kPadN = false;
     static constexpr bool kPadK = false;
     static constexpr bool Persistent = true;
+    static constexpr bool WaspPersistentTiles = UsePersistentTiles;
+    static constexpr bool WaspFullTileRoutes = UseFullTileRoutes;
     static constexpr bool DoubleSmemBuffer = false;
     static constexpr bool SupportsFastRowMajorB = false;
     static constexpr bool SupportsFastColumnMajorA = false;
@@ -2705,4 +2707,5 @@ float grouped_gemm_tileloop(const ck_tile::stream_config& s,
                             const std::vector<std::pair<void*, std::size_t>>& output_resets,
                             bool splitk = false,
                             std::uint32_t requested_num_cu = 0,
-                            ck_tile::index_t flat_grid_size = 0);
+                            ck_tile::index_t flat_grid_size = 0,
+                            ck_tile::GroupedGemmWaspShape common_shape = {});

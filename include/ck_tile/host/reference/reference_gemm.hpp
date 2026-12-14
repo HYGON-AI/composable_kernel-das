@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <cstdlib>
 #include <thread>
 
@@ -183,4 +184,219 @@ void reference_gemm_gpu(DeviceMem& a_device,
 
     return;
 }
+// Sampled GPU reference for equal-size grouped GEMMs with packed A/B rows.
+namespace grouped_gemm_reference {
+
+__host__ __device__ inline uint16_t reference_fp16_rne(float value)
+{
+    const uint32_t bits     = ck_tile::bit_cast<uint32_t>(value);
+    const uint16_t sign     = static_cast<uint16_t>((bits >> 16) & 0x8000u);
+    const unsigned exponent = (bits >> 23) & 0xffu;
+    const unsigned mantissa = bits & 0x7fffffu;
+    if(exponent == 0xffu)
+        return sign | 0x7c00u | (mantissa ? 0x200u | (mantissa >> 13) : 0u);
+    const int e = static_cast<int>(exponent) - 127 + 15;
+    if(e >= 31)
+        return sign | 0x7c00u;
+    if(e <= 0)
+    {
+        if(e < -10)
+            return sign;
+        const unsigned significand = mantissa | 0x800000u;
+        const unsigned shift       = 14 - e;
+        unsigned rounded           = significand >> shift;
+        const unsigned discarded   = significand & ((1u << shift) - 1u);
+        const unsigned halfway     = 1u << (shift - 1u);
+        rounded += discarded > halfway || (discarded == halfway && (rounded & 1u));
+        return sign | static_cast<uint16_t>(rounded);
+    }
+    const unsigned rounded = (mantissa + 0xfffu + ((mantissa >> 13) & 1u)) >> 13;
+    return sign | static_cast<uint16_t>((static_cast<unsigned>(e) << 10) + rounded);
+}
+
+template <typename T>
+__global__ void gpu_ref_w16a16_kernel(const T* a,
+                                      const T* b,
+                                      float* dref,
+                                      size_t a_stride,
+                                      size_t b_stride,
+                                      size_t elements,
+                                      size_t checks,
+                                      int m,
+                                      int n,
+                                      int k,
+                                      bool b_col)
+{
+    const size_t t = blockIdx.x;
+    if(t >= checks)
+        return;
+    const size_t index =
+        checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
+    const size_t mn    = static_cast<size_t>(m) * n;
+    const size_t group = index / mn;
+    const size_t row   = (index / n) % m;
+    const size_t col   = index % n;
+    const T* ag        = a + group * a_stride + row * k;
+    const T* bg        = b + group * b_stride;
+
+    float partial = 0.0f;
+    for(int kk = threadIdx.x; kk < k; kk += blockDim.x)
+    {
+        const float av = ck_tile::type_convert<float>(ag[kk]);
+        const float bv = ck_tile::type_convert<float>(
+            bg[b_col ? col * k + kk : static_cast<size_t>(kk) * n + col]);
+        partial += av * bv;
+    }
+    __shared__ float sdata[256];
+    sdata[threadIdx.x] = partial;
+    __syncthreads();
+    for(unsigned s = blockDim.x >> 1; s > 0; s >>= 1)
+    {
+        if(threadIdx.x < s)
+            sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        __syncthreads();
+    }
+    if(threadIdx.x == 0)
+        dref[t] = sdata[0];
+}
+
+template <typename T>
+__global__ void gpu_check_w16a16_kernel(const uint16_t* c,
+                                        const float* dref,
+                                        unsigned int* d_fail,
+                                        size_t elements,
+                                        size_t checks,
+                                        size_t c_stride,
+                                        size_t guard,
+                                        int m,
+                                        int n)
+{
+    const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if(t >= checks)
+        return;
+    const size_t index =
+        checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
+    const size_t mn    = static_cast<size_t>(m) * n;
+    const size_t group = index / mn;
+    const size_t row   = (index / n) % m;
+    const size_t col   = index % n;
+    const float sum    = dref[t];
+    const float got    = ck_tile::type_convert<float>(
+        ck_tile::bit_cast<T>(c[group * c_stride + guard + row * n + col]));
+    const float tol = fmaxf(1e-2f, fabsf(sum) * 2e-2f);
+    if(!(fabsf(got - sum) <= tol))
+        atomicAdd(d_fail, 1u);
+}
+
+template <typename Output>
+__global__ void gpu_ref_int8_kernel(const signed char* a,
+                                    const signed char* b,
+                                    const float* sa,
+                                    const float* sb,
+                                    uint16_t* dref,
+                                    size_t a_stride,
+                                    size_t b_stride,
+                                    size_t sa_stride,
+                                    size_t sb_stride,
+                                    size_t elements,
+                                    size_t checks,
+                                    int m,
+                                    int n,
+                                    int k,
+                                    bool b_col)
+{
+    const size_t t = blockIdx.x;
+    if(t >= checks)
+        return;
+    const size_t index =
+        checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
+    const size_t mn    = static_cast<size_t>(m) * n;
+    const size_t group = index / mn;
+    const size_t row   = (index / n) % m;
+    const size_t col   = index % n;
+    const signed char* ag = a + group * a_stride + row * k;
+    const signed char* bg = b + group * b_stride;
+
+    int64_t partial = 0;
+    for(int kk = threadIdx.x; kk < k; kk += blockDim.x)
+    {
+        partial += static_cast<int64_t>(ag[kk]) *
+                   static_cast<int64_t>(bg[b_col ? col * k + kk : static_cast<size_t>(kk) * n + col]);
+    }
+    __shared__ int64_t sdata[256];
+    sdata[threadIdx.x] = partial;
+    __syncthreads();
+    for(unsigned s = blockDim.x >> 1; s > 0; s >>= 1)
+    {
+        if(threadIdx.x < s)
+            sdata[threadIdx.x] += sdata[threadIdx.x + s];
+        __syncthreads();
+    }
+    if(threadIdx.x == 0)
+    {
+        const float value = static_cast<float>(static_cast<int32_t>(sdata[0])) *
+                            (sa[group * sa_stride + row] * sb[group * sb_stride + col]);
+        if constexpr(std::is_same_v<Output, ck_tile::bf16_t>)
+            dref[t] = ck_tile::bit_cast<uint16_t>(ck_tile::type_convert<Output>(value));
+        else
+            dref[t] = reference_fp16_rne(value);
+    }
+}
+
+template <typename = void>
+__global__ void gpu_check_int8_kernel(const uint16_t* c,
+                                      const uint16_t* dref,
+                                      unsigned int* d_fail,
+                                      size_t elements,
+                                      size_t checks,
+                                      size_t c_stride,
+                                      size_t guard,
+                                      int m,
+                                      int n)
+{
+    const size_t t = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if(t >= checks)
+        return;
+    const size_t index =
+        checks == elements ? t : (checks == 1 ? 0 : t * (elements - 1) / (checks - 1));
+    const size_t mn    = static_cast<size_t>(m) * n;
+    const size_t group = index / mn;
+    const size_t row   = (index / n) % m;
+    const size_t col   = index % n;
+    if(c[group * c_stride + guard + row * n + col] != dref[t])
+        atomicAdd(d_fail, 1u);
+}
+
+template <typename = void>
+__global__ void gpu_redzone_kernel(uint16_t* c,
+                                   unsigned int* d_rz_fail,
+                                   int groups,
+                                   size_t c_stride,
+                                   size_t guard,
+                                   size_t mn,
+                                   uint16_t sentinel,
+                                   bool reset_only)
+{
+    const int group = blockIdx.x;
+    if(group >= groups || guard == 0)
+        return;
+    uint16_t* base = c + static_cast<size_t>(group) * c_stride;
+    for(size_t i = threadIdx.x; i < guard; i += blockDim.x)
+    {
+        if(reset_only)
+            base[i] = sentinel;
+        else if(base[i] != sentinel)
+            atomicAdd(d_rz_fail, 1u);
+    }
+    for(size_t i = guard + mn + threadIdx.x; i < c_stride; i += blockDim.x)
+    {
+        if(reset_only)
+            base[i] = sentinel;
+        else if(base[i] != sentinel)
+            atomicAdd(d_rz_fail, 1u);
+    }
+}
+
+} // namespace grouped_gemm_reference
+
 } // namespace ck_tile
