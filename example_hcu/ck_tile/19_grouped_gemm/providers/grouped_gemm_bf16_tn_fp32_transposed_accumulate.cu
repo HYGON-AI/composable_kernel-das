@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Copyright (c) 2026 Hygon Info Technologies Ltd.
 // SPDX-License-Identifier: MIT
 
 #include "instances/grouped_gemm_fp32_accumulate_launch.hpp"

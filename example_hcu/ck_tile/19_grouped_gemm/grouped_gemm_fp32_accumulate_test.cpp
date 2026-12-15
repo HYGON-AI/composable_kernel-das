@@ -1,4 +1,4 @@
-// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Copyright (c) 2026 Hygon Info Technologies Ltd.
 // SPDX-License-Identifier: MIT
 
 #include <hip/hip_runtime.h>
