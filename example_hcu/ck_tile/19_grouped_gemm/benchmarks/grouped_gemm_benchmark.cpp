@@ -23,6 +23,7 @@
 #include <iomanip>
 #include <iostream>
 #include <map>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -42,6 +43,28 @@ void api_check(int status)
 {
     if(status != CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_SUCCESS_V1)
         throw std::runtime_error("CK public ABI status=" + std::to_string(status));
+}
+
+template <typename T>
+void fill_random_fp(std::vector<T>& dst, std::mt19937& rng, float lo = -0.75f, float hi = 0.75f)
+{
+    std::uniform_real_distribution<float> dist(lo, hi);
+    for(auto& v : dst)
+        v = ck_tile::type_convert<T>(dist(rng));
+}
+
+inline void fill_random_i8(std::vector<signed char>& dst, std::mt19937& rng)
+{
+    std::uniform_int_distribution<int> dist(-3, 3);
+    for(auto& v : dst)
+        v = static_cast<signed char>(dist(rng));
+}
+
+inline void fill_random_scale(std::vector<float>& dst, std::mt19937& rng)
+{
+    std::uniform_real_distribution<float> dist(0.5f, 1.25f);
+    for(auto& v : dst)
+        v = dist(rng);
 }
 
 struct Stream
@@ -950,14 +973,9 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? ck_tile::type_convert<T>(
-                                       0.25f * static_cast<float>(static_cast<int>((i + seed * 3) % 7) - 3))
-                                 : ck_tile::type_convert<T>(0.0f);
-        for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? ck_tile::type_convert<T>(
-                                       0.25f * static_cast<float>(static_cast<int>((i * 3 + seed) % 7) - 3))
-                                 : ck_tile::type_convert<T>(0.0f);
+        std::mt19937 rng(0x5A170001u + static_cast<uint32_t>(seed));
+        fill_random_fp(a, rng);
+        fill_random_fp(b, rng);
         da.ToDevice(a.data());
         db.ToDevice(b.data());
         std::fill(c.begin(), c.end(), sentinel);
@@ -1031,15 +1049,15 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
     if(!batch)
         run_capture_check(opts, stream.value, launch_gemm);
 
-    if(batch || opts.validate == 2)
+    if(batch || opts.validate == 1)
     {
         const size_t checks = opts.validation_elements == 0
                                   ? elements
                                   : std::min(elements, static_cast<size_t>(opts.validation_elements));
-        ck_tile::DeviceMem dref(opts.validate == 2 && checks > 0 ? checks * sizeof(float) : 16);
+        ck_tile::DeviceMem dref(opts.validate == 1 && checks > 0 ? checks * sizeof(float) : 16);
         ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
         auto prepare_gpu_reference = [&] {
-            if(opts.validate != 2 || checks == 0)
+            if(opts.validate != 1 || checks == 0)
                 return;
             ck_tile::grouped_gemm_reference::gpu_ref_w16a16_kernel<T><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
                 static_cast<const T*>(da.GetDeviceBuffer()),
@@ -1123,7 +1141,7 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
                 },
                 launch_gemm,
                 launch_ck,
-                [&] { return opts.validate == 1 ? validate_cpu(0) : validate_gpu(); });
+                [&] { return opts.validate == 2 ? validate_cpu(0) : validate_gpu(); });
             std::cout << "SUMMARY result=PASS" << std::endl;
             return 0;
         }
@@ -1133,7 +1151,7 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
             return validate_gpu();
         });
     }
-    else if(opts.validate == 1)
+    else if(opts.validate == 2)
         validated = validate_selected(opts, dtype_str, "cpu", validate_cpu);
 
     const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);
@@ -1338,14 +1356,11 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? static_cast<signed char>((i + seed * 3) % 7 - 3) : 0;
-        for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? static_cast<signed char>((i * 3 + seed) % 7 - 3) : 0;
-        for(size_t i = 0; i < sa.size(); ++i)
-            sa[i] = 0.5f + 0.125f * ((i + seed) % 7);
-        for(size_t i = 0; i < sb.size(); ++i)
-            sb[i] = 0.75f + 0.125f * ((i + seed) % 5);
+        std::mt19937 rng(0x5A170002u + static_cast<uint32_t>(seed));
+        fill_random_i8(a, rng);
+        fill_random_i8(b, rng);
+        fill_random_scale(sa, rng);
+        fill_random_scale(sb, rng);
         da.ToDevice(a.data());
         db.ToDevice(b.data());
         dsa.ToDevice(sa.data());
@@ -1462,15 +1477,15 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     if(!batch)
         run_capture_check(opts, stream.value, launch_gemm);
 
-    if(batch || opts.validate == 2)
+    if(batch || opts.validate == 1)
     {
         const size_t checks = opts.validation_elements == 0
                                   ? elements
                                   : std::min(elements, static_cast<size_t>(opts.validation_elements));
-        ck_tile::DeviceMem dref(opts.validate == 2 && checks > 0 ? checks * sizeof(uint16_t) : 16);
+        ck_tile::DeviceMem dref(opts.validate == 1 && checks > 0 ? checks * sizeof(uint16_t) : 16);
         ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
         auto prepare_gpu_reference = [&] {
-            if(opts.validate != 2 || checks == 0)
+            if(opts.validate != 1 || checks == 0)
                 return;
             ck_tile::grouped_gemm_reference::gpu_ref_int8_kernel<Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
                 static_cast<const signed char*>(da.GetDeviceBuffer()),
@@ -1557,7 +1572,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
                 },
                 launch_gemm,
                 launch_ck,
-                [&] { return opts.validate == 1 ? validate_cpu(0) : validate_gpu(); });
+                [&] { return opts.validate == 2 ? validate_cpu(0) : validate_gpu(); });
             std::cout << "SUMMARY result=PASS" << std::endl;
             return 0;
         }
@@ -1567,7 +1582,7 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
             return validate_gpu();
         });
     }
-    else if(opts.validate == 1)
+    else if(opts.validate == 2)
         validated = validate_selected(opts, "int8_nn", "cpu", validate_cpu);
 
     const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);
@@ -1807,14 +1822,11 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        for(size_t i = 0; i < a.size(); ++i)
-            a[i] = opts.validate ? static_cast<signed char>((i + seed * 3) % 7 - 3) : 0;
-        for(size_t i = 0; i < b.size(); ++i)
-            b[i] = opts.validate ? static_cast<signed char>((i * 3 + seed) % 7 - 3) : 0;
-        for(size_t i = 0; i < sa.size(); ++i)
-            sa[i] = 0.5f + 0.125f * ((i + seed) % 7);
-        for(size_t i = 0; i < sb.size(); ++i)
-            sb[i] = 0.75f + 0.125f * ((i + seed) % 5);
+        std::mt19937 rng(0x5A170002u + static_cast<uint32_t>(seed));
+        fill_random_i8(a, rng);
+        fill_random_i8(b, rng);
+        fill_random_scale(sa, rng);
+        fill_random_scale(sb, rng);
         da.ToDevice(a.data());
         db.ToDevice(b.data());
         dsa.ToDevice(sa.data());
@@ -1892,15 +1904,15 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     if(!batch)
         run_capture_check(opts, stream.value, launch_gemm);
 
-    if(batch || opts.validate == 2)
+    if(batch || opts.validate == 1)
     {
         const size_t checks = opts.validation_elements == 0
                                   ? elements
                                   : std::min(elements, static_cast<size_t>(opts.validation_elements));
-        ck_tile::DeviceMem dref(opts.validate == 2 && checks > 0 ? checks * sizeof(uint16_t) : 16);
+        ck_tile::DeviceMem dref(opts.validate == 1 && checks > 0 ? checks * sizeof(uint16_t) : 16);
         ck_tile::DeviceMem dfail(2 * sizeof(unsigned int));
         auto prepare_gpu_reference = [&] {
-            if(opts.validate != 2 || checks == 0)
+            if(opts.validate != 1 || checks == 0)
                 return;
             ck_tile::grouped_gemm_reference::gpu_ref_int8_kernel<Output><<<static_cast<unsigned>(checks), 256, 0, stream.value>>>(
                 static_cast<const signed char*>(da.GetDeviceBuffer()),
@@ -1989,7 +2001,7 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
                 },
                 launch_gemm,
                 launch_ck,
-                [&] { return opts.validate == 1 ? validate_cpu(0) : validate_gpu(); });
+                [&] { return opts.validate == 2 ? validate_cpu(0) : validate_gpu(); });
             std::cout << "SUMMARY result=PASS" << std::endl;
             return 0;
         }
@@ -1999,7 +2011,7 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
             return validate_gpu();
         });
     }
-    else if(opts.validate == 1)
+    else if(opts.validate == 2)
         validated = validate_selected(opts, "int8_nt", "cpu", validate_cpu);
 
     const PerfStats perf = run_timing_avg(opts, stream.value, launch_ck);

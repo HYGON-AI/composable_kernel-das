@@ -6,7 +6,7 @@
 namespace ck_tile {
 
 // Simplified general rule-based dispatch selector for scaled INT8 NN -> BF16/FP16 on gfx936.
-inline Int8NNInstanceId select_int8_nn_instance(int /*g*/, int m, int n, int k)
+inline Int8NNInstanceId select_int8_nn_instance(int g, int m, int n, int k)
 {
     using Id = Int8NNInstanceId;
 
@@ -25,6 +25,8 @@ inline Int8NNInstanceId select_int8_nn_instance(int /*g*/, int m, int n, int k)
     {
         if(m < 512 && k <= 768)
             return Id::matrix_128x128;
+        if(m == 256 && k == 2048 && g * n <= 8192)
+            return Id::matrix_128x256;
         if(k >= 4096)
             return Id::prefill_n_band;
         if(k == 1536)
@@ -35,21 +37,37 @@ inline Int8NNInstanceId select_int8_nn_instance(int /*g*/, int m, int n, int k)
         return k <= 1536 ? Id::matrix_128x128 : Id::matrix_128x256;
 
     // 3. Decode Tier: M < 128
+    if(m <= 8)
+    {
+        if(n >= 4096 && k >= 4096)
+            return (k == 4096 && m <= 4) ? Id::decode32_bk64_no_priority : Id::decode_bk64;
+        if(g >= 32 && n == 4096 && k >= 1536)
+            return Id::decode64_bk64_two_slots_no_priority;
+        if(k <= 1536 || (n == 4096 && k == 2048) || (k == 2048 && n <= 1536 && g <= 16))
+            return Id::wave16_n128_three_slots_slc_b;
+        return Id::decode32_bk64_no_priority;
+    }
+    if(m <= 16)
+    {
+        if(k == 2048 && n <= 1536)
+            return g <= 8 ? Id::wave32_n64_slc_b
+                          : (g >= 32 ? Id::decode32_bk64_no_priority : Id::wave16_n128_aligned_slc_b);
+        return k >= 1024 ? Id::decode32_bk64_no_priority : Id::wave16_n128_aligned_slc_b;
+    }
+    if(m == 32)
+    {
+        if(n <= 2048 && (k == 512 || (k <= 768 && g >= 8)))
+            return Id::wave32_n128_vector_a_first;
+        if(k == 2048 && n <= 1536 && g <= 8)
+            return Id::wave32_pair_scale_reverse_n;
+        if(k <= 768 || (k == 2048 && n <= 1536) || (n >= 3072 && k >= 1024))
+            return Id::decode32_bk64_no_priority;
+        return Id::decode_bk64;
+    }
     if(m == 64 && n >= 3072 && k >= 1024)
         return Id::decode_bk64_vector_store;
-    if(m <= 8 && n >= 4096 && k >= 4096)
-        return (k == 4096 && m <= 4) ? Id::decode32_bk64_no_priority : Id::decode_bk64;
-    if(m <= 8 && (k <= 1536 || n == 4096))
-        return Id::wave16_n128_three_slots_slc_b;
-    if(m <= 32 && k == 2048 && (n == 1024 || n == 1536))
-        return m <= 8 ? Id::decode32_bk64_no_priority
-                      : (m == 32 ? Id::wave32_pair_scale_reverse_n : Id::decode_bk64_vector_store);
-    if(n >= 3072 && k >= 1024)
-        return Id::decode32_bk64_no_priority;
-    if(m <= 16)
-        return Id::wave16_n128;
-    if(m == 32 && n <= 2048 && k <= 768)
-        return Id::wave32_vector_a;
+    if(m == 64 && n <= 256 && k <= 512)
+        return Id::decode64_bk64_two_slots_no_priority;
     return Id::decode_bk64;
 }
 

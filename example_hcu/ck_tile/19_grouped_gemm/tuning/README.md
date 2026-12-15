@@ -44,10 +44,10 @@ ctest --test-dir build \
 
 调优入口脚本为 [tune_ck_grouped_gemm.py](tune_ck_grouped_gemm.py)，默认读取同目录下的 [shapes_1191.csv](shapes_1191.csv)（`ID,M,N,K,G,phase`）：
 - **Step A（Enumerate & Probe）**：调用 `--tune-enumerate=1`，通过 `list_candidates_*` 与 `probe_instance_*` 过滤出已编译且满足该 shape 对齐/步长/LDS/32-bit 寻址/非 fallback 约束的实例，并将当前默认 Selector 实例保底纳入候选集。
-- **Step B（Stage 1 批量初筛）**：通过 `--instance-ids=...` 批量下发受支持候选，在同一进程内复用设备输入/输出显存运行快速 timing（默认 `--screen-warmup=3 --screen-repeat=5`）；默认 `--screen-validate=2`，使用 GPU Reference 完成精度与越界校验。
+- **Step B（Stage 1 批量初筛）**：通过 `--instance-ids=...` 批量下发受支持候选，在同一进程内复用设备输入/输出显存运行快速 timing（默认 `--screen-warmup=3 --screen-repeat=5`）；默认 `--screen-validate=1`，使用 GPU Reference 完成精度与越界校验。
 - **Step C（Stage 2 精测）**：取 Stage 1 最优 `Top-K`（默认 `--top-k=5`）外加当前默认 Selector 实例作为 baseline，以正式次数（默认 `--warmup=10 --repeat=20`）+ HIP Graph capture 检查精测并选出 winner。
 
-初筛的 `--screen-validate` 和精测的 `--validate` 均支持 `0`（关闭）、`1`（CPU）、`2`（GPU），默认使用 GPU。
+初筛的 `--screen-validate` 和精测的 `--validate`（别名 `--v`）均支持 `0`（关闭校验）、`1`（GPU Reference）、`2`（CPU Reference），默认均为 `1`。
 
 ### 常用命令示例
 
@@ -62,7 +62,7 @@ HIP_VISIBLE_DEVICES=0 python3 example_hcu/ck_tile/19_grouped_gemm/tuning/tune_ck
   --bench-bin "$BENCH" \
   --dtype=int8 --output-dtype=bf16 --layout=NT \
   --m=2048 --n=4096 --k=2048 --groups=4 \
-  --gpu=0 --dry-run --out=/tmp/tune_dry
+  --gpu=0 --dry-run --out=./tune_dry
 ```
 
 2. **对 1191 个 shape 运行某类算子的完整 Tuning（支持断点续跑与 `--detach` 后台）**
@@ -157,7 +157,7 @@ $BENCH --dtype=bf16 --layout=NN --groups=8 --m=32 --n=2048 --k=2048 \
 
 # 多实例批测（GPU Reference 校验 + JSON 输出）
 $BENCH --dtype=bf16 --layout=NN --groups=64 --m=256 --n=1024 --k=2048 \
-  --instance-ids=5016,7040 --validate=2 --correctness-repeats=1 --time=1 --json=1
+  --instance-ids=5016,7040 --validate=1 --correctness-repeats=1 --time=1 --json=1
 ```
 
 4. **单独导出某 shape 的可用候选清单**

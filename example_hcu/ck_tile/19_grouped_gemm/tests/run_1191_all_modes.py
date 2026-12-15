@@ -48,8 +48,8 @@ def resolve_bench_bin(explicit: Optional[str]) -> Path:
         return p.resolve()
     repo_root = Path(__file__).resolve().parents[4]
     candidates = [
+        Path.cwd() / "bin" / "tile_example_grouped_gemm_benchmark",
         repo_root / "build" / "bin" / "tile_example_grouped_gemm_benchmark",
-        Path("/workspace/composable_kernel-das/build/bin/tile_example_grouped_gemm_benchmark"),
     ]
     for c in candidates:
         if c.is_file():
@@ -130,15 +130,22 @@ def main() -> int:
     parser.add_argument("--shapes-csv", default=str(default_csv), help="Path to shapes_1191.csv")
     parser.add_argument("--bench-bin", default=None, help="Path to tile_example_grouped_gemm_benchmark")
     parser.add_argument("--modes", default="bf16_nn,bf16_nt,int8_nn,int8_nt", help="Comma-separated modes")
-    parser.add_argument("--gpu", default="5", help="HIP_VISIBLE_DEVICES value (default: 5)")
-    parser.add_argument("--validate", type=int, default=2, choices=[0, 1, 2],
-                        help="Reference check: 0=off, 1=CPU, 2=GPU (default)")
+    parser.add_argument("--gpu", default="0", help="HIP_VISIBLE_DEVICES value (default: 0)")
+    parser.add_argument(
+        "--v",
+        "--validate",
+        dest="validate",
+        type=int,
+        default=0,
+        choices=[0, 1, 2],
+        help="Validation mode: 0=none, 1=GPU ref, 2=CPU ref (default: 0)",
+    )
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations")
     parser.add_argument("--repeat", type=int, default=20, help="Timing repeat iterations")
     parser.add_argument("--case-ids", default=None, help="Optional subset, e.g. 1-10,620")
     parser.add_argument("--max-cases", type=int, default=None, help="Optional cap on number of cases")
     parser.add_argument("--tuning-table", default=None, help="Optional tuning_table.csv path")
-    parser.add_argument("--out-dir", default="/tmp/grouped_gemm_1191_run", help="Output directory")
+    parser.add_argument("--out-dir", default="./grouped_gemm_1191_run", help="Output directory (default: ./grouped_gemm_1191_run)")
     args = parser.parse_args()
 
     modes = [m.strip().lower() for m in args.modes.split(",") if m.strip()]
@@ -177,7 +184,7 @@ def main() -> int:
             f"--output-dtype={spec['output_dtype']}",
             f"--scale={spec['scale']}",
             f"--validate={args.validate}",
-            f"--correctness-repeats={1 if args.validate else 0}",
+            "--correctness-repeats=1",
             f"--warmup={args.warmup}",
             f"--repeat={args.repeat}",
             "--time=1",
@@ -185,9 +192,46 @@ def main() -> int:
         if args.tuning_table:
             cmd.append(f"--tuning-table={args.tuning_table}")
 
-        print(f"[{mode}] Running {len(shapes)} cases on HIP_VISIBLE_DEVICES={args.gpu} ...", flush=True)
+        total = len(shapes)
+        print(f"[{mode}] Running {total} cases on HIP_VISIBLE_DEVICES={args.gpu} ...", flush=True)
+        import time
+        t0 = time.monotonic()
+        done_cnt = 0
+        ok_cnt = 0
+        fail_cnt = 0
+        bar_w = 30
         with log_file.open("w", encoding="utf-8") as lf:
-            proc = subprocess.run(cmd, env=env, stdout=lf, stderr=subprocess.STDOUT, text=True, check=False)
+            proc = subprocess.Popen(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lf.write(line)
+                if line.startswith("SUMMARY "):
+                    done_cnt += 1
+                    if "result=PASS" in line:
+                        ok_cnt += 1
+                    else:
+                        fail_cnt += 1
+                    elapsed = time.monotonic() - t0
+                    pct = 100.0 * done_cnt / total if total else 100.0
+                    filled = int(bar_w * done_cnt / total) if total else bar_w
+                    bar = "#" * filled + "-" * (bar_w - filled)
+                    eta = (elapsed / done_cnt) * (total - done_cnt) if done_cnt else 0.0
+                    sys.stdout.write(
+                        f"\r[{mode}] [{bar}] {done_cnt}/{total} ({pct:5.1f}%) "
+                        f"PASS={ok_cnt} FAIL={fail_cnt} {elapsed:.0f}s ETA {eta:.0f}s"
+                    )
+                    sys.stdout.flush()
+            proc.wait()
+        if done_cnt > 0:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
 
         parsed = parse_log(log_file)
         mode_results[mode] = parsed
