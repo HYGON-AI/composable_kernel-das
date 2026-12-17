@@ -627,12 +627,30 @@ set_tests_properties(tile_example_grouped_gemm_fp32_accumulate_test
     PROPERTIES LABELS "hcu;ck_tile;grouped_gemm;device_args;correctness")
 
 # 可参数化的生产调用示例：复用 Primus 使用的 versioned device-args ABI，
-# 运行时只选择 CK 已经预编译的 stable InstanceId。BLAS 通过 dlopen 加载，
-# 可指定 hipBLASLt 安装根目录或单个 ELF，不把某个 BLAS 安装路径写死进 CK。
+# 运行时只选择 CK 已经预编译的 stable InstanceId。普通模式用 dlopen 加载 BLAS；
+# FP32 对照可选链接 hipBLASLt GroupedGemm，两者均只用于 benchmark。
+# 单独编译 gfx936 和 gfx938 共用的 beta=0 对照，只链接到 benchmark。
+add_library(ck_tile_hcu_grouped_gemm_fp32_write_control OBJECT EXCLUDE_FROM_ALL
+    instances/grouped_gemm_fp32_overwrite_control.cpp)
+target_include_directories(ck_tile_hcu_grouped_gemm_fp32_write_control
+    PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+target_compile_options(ck_tile_hcu_grouped_gemm_fp32_write_control
+    PRIVATE "-Wno-unused-template" "-Wno-unneeded-internal-declaration")
+ck_tile_hcu_grouped_gemm_apply_codegen(ck_tile_hcu_grouped_gemm_fp32_write_control)
+
 add_executable(tile_example_grouped_gemm_device_args_benchmark EXCLUDE_FROM_ALL
-    grouped_gemm_device_args_benchmark.cpp)
+    grouped_gemm_device_args_benchmark.cpp
+    $<TARGET_OBJECTS:ck_tile_hcu_grouped_gemm_fp32_write_control>)
 target_link_libraries(tile_example_grouped_gemm_device_args_benchmark
     PRIVATE ck_tile_hcu_grouped_gemm ${CMAKE_DL_LIBS})
+option(CK_GROUPED_GEMM_BENCHMARK_FP32_HIPBLASLT
+    "Enable the native hipBLASLt Grouped GEMM FP32 comparison in the device-args benchmark" OFF)
+if(CK_GROUPED_GEMM_BENCHMARK_FP32_HIPBLASLT)
+    find_package(hipblaslt REQUIRED CONFIG)
+    target_compile_definitions(tile_example_grouped_gemm_device_args_benchmark
+        PRIVATE CK_GROUPED_GEMM_BENCHMARK_FP32_HIPBLASLT)
+    target_link_libraries(tile_example_grouped_gemm_device_args_benchmark PRIVATE roc::hipblaslt)
+endif()
 
 # 若需要让编译期头文件也严格跟随 Primus 的 hipBLASLt 安装，可在配置时设置
 # -DCK_GROUPED_GEMM_HIPBLASLT_ROOT=...；未设置时继续使用工具链自带头文件。
