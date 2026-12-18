@@ -28,6 +28,25 @@
 
 namespace ck_tile {
 
+// Physical sequence starts select the tensor slice. Padded attention must use
+// the logical lengths for masking, early exits and deterministic dQ reduction.
+struct FmhaBwdLengths
+{
+    const int32_t* q     = nullptr;
+    const int32_t* k     = nullptr;
+    const int32_t* cu_q  = nullptr;
+    const int32_t* cu_k  = nullptr;
+
+    CK_TILE_DEVICE index_t queries(index_t b, index_t physical) const
+    {
+        return q ? q[b] : (cu_q ? cu_q[b + 1] - cu_q[b] : physical);
+    }
+    CK_TILE_DEVICE index_t keys(index_t b, index_t physical) const
+    {
+        return k ? k[b] : (cu_k ? cu_k[b + 1] - cu_k[b] : physical);
+    }
+};
+
 template <typename FmhaPipeline_, typename KGradEpiloguePipeline_, typename VGradEpiloguePipeline_>
 struct FmhaBwdDQDKDVKernel
 {
@@ -72,9 +91,10 @@ struct FmhaBwdDQDKDVKernel
     template <typename T> struct t2s;
     template <> struct t2s<ck_tile::fp16_t> { static constexpr const char * name = "fp16"; };
     template <> struct t2s<ck_tile::bf16_t> { static constexpr const char * name = "bf16"; };
+    template <> struct t2s<float> { static constexpr const char * name = "fp32"; };
     // clang-format on
 
-    CK_TILE_HOST static std::string GetName()
+    CK_TILE_HOST static std::string GetName(bool use_tf32 = false)
     {
         // sync with generate.py
         // clang-format off
@@ -94,7 +114,7 @@ struct FmhaBwdDQDKDVKernel
             if (kPadHeadDimV) n += "dv";
             return n.empty() ? n : std::string("p") + n; }();
         return
-            _SS_("fmha_bwd_d") + _TS_(bfs::kQKHeaddim) + "_" + _SS_(t2s<QDataType>::name) +
+            _SS_("fmha_bwd_d") + _TS_(bfs::kQKHeaddim) + "_" + _SS_(use_tf32 ? "tf32" : t2s<QDataType>::name) +
             (std::is_same_v<KGradDataType, float> && std::is_same_v<QDataType, bf16_t> ? "_fp32kv" : "") +
             (std::is_same_v<KGradDataType, float> && std::is_same_v<QDataType, bf16_t> ? "_fp32kv" : "") +
             "_" + (kIsGroupMode ? "group" : "batch") + "_" +
@@ -174,6 +194,7 @@ struct FmhaBwdDQDKDVKernel
         // dbias_buf 或临时 buffer），runner 侧读出并与 CPU reference 对比验证。
         // 模式含义见 fmha_bwd_runner.hpp 的解析逻辑。
         ck_tile::index_t debug_dump_mode = 0; // 0: off, 1: p_gemm -> dq_acc, 2: ds_gemm -> dq_acc
+        FmhaBwdLengths lengths{};
     };
 
     struct FmhaBwdCommonBiasKargs
@@ -780,6 +801,11 @@ struct FmhaBwdDQDKDVKernel
             }
         }
 
+        kargs.seqlen_q = kargs.lengths.queries(i_batch, kargs.seqlen_q);
+        kargs.seqlen_k = kargs.lengths.keys(i_batch, kargs.seqlen_k);
+        if(kargs.seqlen_k <= i_n0)
+            return;
+
         // for simplicity, batch stride we just modify the pointer
         const QDataType* q_ptr = reinterpret_cast<const QDataType*>(kargs.q_ptr) +
                                  static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_q +
@@ -1144,6 +1170,14 @@ struct FmhaBwdDQDKDVKernel
                 return FmhaMask{kargs.seqlen_q, kargs.seqlen_k};
         }();
 
+        // Compile out the diagnostic branches in production FP32 kernels. Keeping
+        // all intermediate tiles live for dumping causes extensive VGPR spills.
+#if defined(CK_TILE_FMHA_BWD_FP32_DEBUG_DUMP)
+        const auto debug_dump_mode = kargs.debug_dump_mode;
+#else
+        const auto debug_dump_mode = std::is_same_v<QDataType, float> ? 0 : kargs.debug_dump_mode;
+#endif
+
         auto [dk_acc_tile, dv_acc_tile] = FmhaPipeline{}(q_dram_window,
                                                          k_dram_window,
                                                          v_dram_window,
@@ -1163,7 +1197,7 @@ struct FmhaBwdDQDKDVKernel
                                                          scale_rp_undrop,
                                                          smem_ptr,
                                                          dropout,
-                                                         kargs.debug_dump_mode);
+                                                         debug_dump_mode);
 
         auto dk_dram = [&]() {
             const auto dk_dram_naive = make_naive_tensor_view<address_space_enum::global>(
@@ -1229,6 +1263,7 @@ struct FmhaBwdOGradDotOKernel
     template <typename T> struct t2s;
     template <> struct t2s<ck_tile::fp16_t> { static constexpr const char * name = "fp16"; };
     template <> struct t2s<ck_tile::bf16_t> { static constexpr const char * name = "bf16"; };
+    template <> struct t2s<float> { static constexpr const char * name = "fp32"; };
     // clang-format on
 
     CK_TILE_HOST static std::string GetName()
@@ -1272,6 +1307,7 @@ struct FmhaBwdOGradDotOKernel
         ck_tile::index_t nhead_stride_do;
         ck_tile::index_t nhead_stride_o;
         ck_tile::index_t nhead_stride_d;
+        FmhaBwdLengths lengths{};
     };
 
     struct FmhaBwdOGradDotOBatchModeKargs : FmhaBwdOGradDotOCommonKargs
@@ -1410,6 +1446,10 @@ struct FmhaBwdOGradDotOKernel
             batch_offset_d  = static_cast<long_index_t>(i_batch) * kargs.batch_stride_d;
         }
 
+        kargs.seqlen_q = kargs.lengths.queries(i_batch, kargs.seqlen_q);
+        if(kargs.seqlen_q <= i_m0)
+            return;
+
         // for simplicity, batch stride we just modify the pointer
         const ODataType* o_ptr = reinterpret_cast<const ODataType*>(kargs.o_ptr) +
                                  static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_o +
@@ -1485,6 +1525,7 @@ struct FmhaBwdConvertQGradKernel
     template <typename T> struct t2s;
     template <> struct t2s<ck_tile::fp16_t> { static constexpr const char * name = "fp16"; };
     template <> struct t2s<ck_tile::bf16_t> { static constexpr const char * name = "bf16"; };
+    template <> struct t2s<float> { static constexpr const char * name = "fp32"; };
     // clang-format on
 
     CK_TILE_HOST static std::string GetName()
@@ -1530,6 +1571,7 @@ struct FmhaBwdConvertQGradKernel
         ck_tile::index_t stride_dq_acc;
         ck_tile::index_t nhead_stride_dq;
         ck_tile::index_t nhead_stride_dq_acc;
+        FmhaBwdLengths lengths{};
     };
 
     struct FmhaBwdConvertQGradDeterministicKargs
@@ -1687,6 +1729,12 @@ struct FmhaBwdConvertQGradKernel
             batch_offset_dq_acc = static_cast<long_index_t>(i_batch) * kargs.batch_stride_dq_acc;
         }
 
+        kargs.seqlen_q = kargs.lengths.queries(i_batch, kargs.seqlen_q);
+        if constexpr(kIsDeterministic)
+            kargs.seqlen_k = kargs.lengths.keys(i_batch, kargs.seqlen_k);
+        if(kargs.seqlen_q <= i_m0)
+            return;
+
         // for simplicity, batch stride we just modify the pointer
         QGradDataType* dq_ptr = reinterpret_cast<QGradDataType*>(kargs.dq_ptr) +
                                 static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_dq +
@@ -1696,12 +1744,11 @@ struct FmhaBwdConvertQGradKernel
         const auto dq_acc_dram = [&, i_nhead_ = i_nhead]() {
             if constexpr(kIsDeterministic)
             {
-                const AccDataType* dq_acc_ptr =
-                    reinterpret_cast<const AccDataType*>(kargs.dq_acc_ptr) +
-                    static_cast<long_index_t>(i_nhead_) * (kargs.nhead_stride_dq_acc) +
-                    batch_offset_dq_acc;
-
                 const index_t nsplits = ck_tile::integer_divide_ceil(kargs.seqlen_k, kN0);
+                const auto* dq_acc_ptr = static_cast<const AccDataType*>(kargs.dq_acc_ptr);
+                if(nsplits > 0)
+                    dq_acc_ptr += static_cast<long_index_t>(i_nhead_) * kargs.nhead_stride_dq_acc +
+                                  batch_offset_dq_acc;
 
                 auto dq_acc_dram_naive = make_naive_tensor_view<address_space_enum::global>(
                     dq_acc_ptr,

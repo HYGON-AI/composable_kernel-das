@@ -30,6 +30,68 @@ This example provides recipes for `tile_example_fmha_fwd`, `tile_example_fmha_bw
 > The remaining arguments are optional and are passed through to CMake.
 > E.g. `-G Ninja` specifies ninja as the build system.
 
+## Pure FP32 training on gfx936 and gfx938
+
+With `-prec=fp32`, Q, K, V, O, dO, dQ, dK and dV are FP32. Both passes use
+FP32 for GEMM operands, accumulation and softmax without converting to FP16 or BF16.
+
+From the repository root, use an existing DTK build directory and set both
+receipts to 800 for FP32 only, or 802 to include the default FP16/BF16 kernels
+(receipt 3). Set `arch` to the target device.
+
+```bash
+arch=gfx938  # or gfx936
+receipt=800
+cmake -S . -B build -DGPU_TARGETS="$arch" -DBUILD_EXAMPLE=ON \
+  -DFMHA_FWD_ENABLE_APIS=fwd -DFMHA_FWD_RECEIPT="$receipt" -DFMHA_BWD_RECEIPT="$receipt" \
+  -DFMHA_FWD_OPT_DIM=32,48,64,96,128,192,256 -DFMHA_BWD_OPT_DIM=32,64,128 \
+  -DFMHA_FWD_KERNEL_FILTER= -DFMHA_BWD_KERNEL_FILTER=
+cmake --build build --target tile_example_fmha_fwd tile_example_fmha_bwd -j 16
+```
+
+Run the examples and regression tests from the same directory:
+
+```bash
+build/bin/tile_example_fmha_fwd -prec=fp32 -b=1 -h=1 -s=37 -s_k=53 -d=64 -lse=1 -v=1 -kname=1
+build/bin/tile_example_fmha_bwd -prec=fp32 -b=1 -h=1 -s=37 -s_k=53 -d=64 -v=1 -kname=1
+python3 -B example_hcu/ck_tile/01_fmha/test_hcu_codegen.py
+python3 -B example_hcu/ck_tile/01_fmha/test_hcu_fp32.py build/bin --arch "$arch" --jobs 4
+```
+
+This build supports head dimensions 1–256 for FWD (row-major V) and 1–128 for
+BWD. Q/K and V may have different head dimensions. Batch and variable-length
+group modes support GQA/MQA, padding, causal and sliding window masks, bias
+and its gradient, ALiBi, dropout replay and sink. The cache APIs are separate.
+
+`-kname=1` prints the selected kernel. With `-v=1`, both examples should report `valid:y`.
+The FP32 examples compare against a CPU reference with `atol=rtol=1e-5` for
+O and LSE and `atol=rtol=1e-4` for gradients. See the
+[FP32 results](FMHA_FP32_TF32_PERF.md#fp32) for timings against PyTorch 2.14 Eager.
+
+## TF32 training on gfx936 and gfx938
+
+TF32 uses the same FP32 tensors and supports the same features as FP32.
+Only GEMM operands use TF32. Accumulation, softmax, exp, LSE and gradient
+reductions remain FP32.
+
+Run the [CMake commands above](#pure-fp32-training-on-gfx936-and-gfx938) with
+`receipt=810` for TF32 only or `receipt=812` for both FP32 and TF32. Then run:
+
+```bash
+build/bin/tile_example_fmha_fwd -prec=tf32 -b=1 -h=8 -s=512 -s_k=512 -d=128 -lse=1 -v=1 -kname=1
+build/bin/tile_example_fmha_bwd -prec=tf32 -b=1 -h=8 -s=512 -s_k=512 -d=128 -v=1 -kname=1
+python3 -B example_hcu/ck_tile/01_fmha/test_hcu_fp32.py build/bin --prec tf32 --arch "$arch" --jobs 4
+```
+
+The standalone TF32 BWD example reconstructs O and LSE on the CPU using TF32
+GEMM operands. See the [accuracy checks](FMHA_FP32_TF32_PERF.md#accuracy) for
+both modes against strict FP32 Eager and the [TF32 results](FMHA_FP32_TF32_PERF.md#tf32)
+for timings with TF32 enabled in PyTorch.
+
+For training, set `data_type` to `"fp32"` or `"tf32"` in both `fmha_fwd_traits`
+and `fmha_bwd_traits`. Pass the actual FWD outputs O and LSE (`-lse=1`) to BWD
+and allocate `launcher.workspace_size` bytes as in [benchmark_fp32.cpp](benchmark_fp32.cpp).
+
 ## HCU extended forward validation
 
 The gfx936/gfx938 generators provide FP16/BF16 append-KV, split-KV and paged-KV
@@ -74,10 +136,10 @@ CK FWD; a seed from another attention implementation alone does not establish th
 same mask. No new argument field is needed. The generator keeps load and replay
 in separate receipts so their runtime trait predicates cannot overlap.
 
-The supported backward closure is fixed-length batch, FP16/BF16, head dimensions
+The low-precision backward closure is fixed-length batch, FP16/BF16, head dimensions
 up to 128, no bias/dbias and non-deterministic gradients. Receipt 400 remains
 unsupported on these targets. gfx946 retains its previous load-only example
-configuration. The ordinary FWD path still requires head dimensions divisible by
+configuration. The ordinary low-precision FWD path requires head dimensions divisible by
 8, while the padded BWD path supports dimensions 1 through 128.
 
 The launch API rejects a missing randval buffer for load/store policies, invalid

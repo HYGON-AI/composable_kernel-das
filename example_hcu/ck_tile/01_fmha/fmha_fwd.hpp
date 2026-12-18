@@ -24,6 +24,10 @@ struct FmhaFwdFp32
 {
 };
 
+struct FmhaFwdTf32 : FmhaFwdFp32
+{
+};
+
 struct FmhaFwdFp16
 {
 };
@@ -77,6 +81,11 @@ struct FmhaFwdTypeConfig<FmhaFwdFp32>
     using PDataType             = float; // data type for A matrix of second gemm
     using OaccDataType          = float; // data type for second gemm accumulation
     using ODataType             = float;
+};
+
+template <>
+struct FmhaFwdTypeConfig<FmhaFwdTf32> : FmhaFwdTypeConfig<FmhaFwdFp32>
+{
 };
 
 template <>
@@ -798,17 +807,19 @@ auto fmha_fwd_create_kargs_and_grids(fmha_fwd_args args)
         }
     }();
 
-    if constexpr(FmhaKernel::kIsGroupMode)
+    if constexpr(FmhaKernel::kHasSink)
     {
-        dim3 grids =
-            FmhaKernel::GridSize(args.batch, args.nhead_q, args.max_seqlen_q, args.hdim_v);
-        return ck_tile::make_tuple(kargs, grids);
+        kargs.sink_ptr  = static_cast<const float*>(args.sink_ptr);
+        kargs.sink_size = args.sink_size;
     }
-    else
+    if constexpr(FmhaKernel::kUseLogicalLengths)
     {
-        dim3 grids = FmhaKernel::GridSize(args.batch, args.nhead_q, args.max_seqlen_q, args.hdim_v);
-        return ck_tile::make_tuple(kargs, grids);
+        kargs.seqlen_q_ptr    = static_cast<const int32_t*>(args.seqlen_q_ptr);
+        kargs.cu_seqlen_q_ptr = static_cast<const int32_t*>(args.cu_seqlen_q_ptr);
+        kargs.cu_seqlen_k_ptr = static_cast<const int32_t*>(args.cu_seqlen_k_ptr);
     }
+    dim3 grids = FmhaKernel::GridSize(args.batch, args.nhead_q, args.max_seqlen_q, args.hdim_v);
+    return ck_tile::make_tuple(kargs, grids);
 }
 
 template <typename FmhaKernel>

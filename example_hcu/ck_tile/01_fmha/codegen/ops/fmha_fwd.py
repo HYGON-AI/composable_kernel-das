@@ -12,7 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, ClassVar, Iterable, List, Optional, Tuple
 
-from codegen.arch import ArchTrait, get_factories_for_targets, get_hcu_arch_tag
+from codegen.arch import (
+    HCU_FLOAT_MODES, HCU_FP32_TARGETS, ArchTrait, training_choices,
+    get_factories_for_targets, get_hcu_arch_tag,
+)
 from codegen.cmake_config import GEN_DIR
 from codegen.cpp_symbol_map import (
     LAYOUT_MAP,
@@ -31,9 +34,13 @@ from codegen.cpp_symbol_map import (
 )
 from codegen.utils import check_duplicates_and_paddings, if_, indent, update_file
 
+# Do not expose this mode to separate cache APIs.
+FWD_TRAINING_TYPES = {**FWD_DTYPE_MAP, "tf32": "FmhaFwdTf32"}
+
 
 DTYPE_BITS = {
     "fp32": 32,
+    "tf32": 32,
     "fp16": 16,
     "bf16": 16,
     "fp8": 8,
@@ -103,7 +110,9 @@ using fmha_traits = ck_tile::TileFmhaTraits<{F_spad},
                                             {F_lse},
                                             {F_dropout},
                                             false,
-                                            {F_occupancy}>;
+                                            {F_occupancy},
+                                            {F_trait_sink},
+                                            std::is_same_v<fmha_dtype, FmhaFwdTf32>>;
 
 using fmha_variant = ck_tile::ComposedAttention<{F_logits} * ck_tile::LOGITS_SOFT_CAP, CK_TILE_FMHA_FWD_FAST_EXP2>;
 
@@ -147,7 +156,7 @@ float fmha_fwd_<trait, {F_arch.tag}>(const ck_tile::stream_config& s, fmha_fwd_a
 {{
     using k_ = fmha_kernel;
     if(s.log_level_ > 0)
-        std::cout << ", {F_kname}" << std::flush;
+        std::cout << ", {F_kname}" << std::flush;{F_unaligned}
     auto [kargs, grids] = {F_kargs_creator}<k_>(a);
     const dim3 blocks                      = k_::BlockSize();
     constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
@@ -158,6 +167,21 @@ float fmha_fwd_<trait, {F_arch.tag}>(const ck_tile::stream_config& s, fmha_fwd_a
 
 #endif // !defined(__HIP_DEVICE_COMPILE__) || ({F_arch.preprocessor_check})
 """
+
+# The async K path already loads one FP32 value per lane. Scalar Q, V and O
+# accesses are needed when the last float4 would cross a row boundary.
+FMHA_FWD_FP32_UNALIGNED = """
+    if(a.hdim_q % 4 || a.hdim_v % 4)
+    {{
+        using pipeline = ck_tile::BlockFmhaPipelineQRKSVSAsync<fmha_pipeline_problem,
+            ck_tile::BlockFmhaPipelineQRKSVSAsyncDefaultPolicy, true>;
+        using kernel = ck_tile::FmhaFwdKernel<fmha_tile_partitioner, pipeline, fmha_epilogue>;
+        auto [params, grid] = fmha_fwd_create_kargs_and_grids<kernel>(a);
+        if(s.log_level_ > 0)
+            std::cout << "_scalar_head" << std::flush;
+        return ck_tile::launch_kernel(s, ck_tile::make_kernel<kernel::kBlockSize,
+            kernel::kBlockPerCu, {arch}>(kernel{{}}, grid, kernel::BlockSize(), 0, params));
+    }}"""
 
 FMHA_FWD_API_FILENAME = "fmha_fwd_api.cpp"
 FMHA_FWD_API_HEADER = """
@@ -251,7 +275,7 @@ FMHA_FWD_API_PER_HDIM_CASE = """{F_if}(t.hdim_q <= {F_hdim} && t.hdim_v <= {F_hd
 FMHA_FWD_API_INNER_DISPATCH = """{F_if}((t.is_group_mode == {F_mode}) && (t.is_v_rowmajor == {F_vlayout}) && (t.has_logits_soft_cap == {F_logits}) && ({F_mask_check}) && (t.bias_type == {F_bias_check}) && (t.has_lse == {F_lse})  && (t.has_dropout == {F_dropout}) && (t.qscale_type == {F_qscale_check}) && (t.skip_min_seqlen_q == {F_skip}) &&(t.has_sink == {F_sink}) &&
         ({F_scheck}) && ({F_seqtune}) && ({F_skcheck}) && ({F_dcheck}) && ({F_dvcheck}) && ({F_constraint})) {{
     using trait_ = fmha_fwd_traits_<{F_hdim}, {F_dtype}, {F_mode}, {F_bm0}, {F_bn0}, {F_bk0}, {F_bn1}, {F_bk1}, {F_bk0max}, {F_vlayout}, {F_pipeline_enum}, {F_logits}, {F_mask}, {F_bias}, {F_lse}, {F_dropout}, {F_qscale}, {F_spad}, {F_skpad}, {F_dpad}, {F_dvpad}, {F_trload}, {F_skip}, {F_sink}>;
-    return fmha_fwd_<trait_, {F_arch.tag}>(s, a);
+    return {F_launcher}<trait_, {F_arch.tag}>(s, a);
 }}
 """
 
@@ -301,6 +325,15 @@ class FmhaFwdApiTrait:
     constraint: CppConstraint
     hdim_v_: str = ""  # problem V head_dim; falls back to bn1 in register_traits if empty
 
+    def use_online_fp32(self) -> bool:
+        return (
+            self.arch.name in HCU_FP32_TARGETS and self.dtype in HCU_FLOAT_MODES
+            and int(self.hdim) in (64, 128)
+            and self.mode == "batch" and self.vlayout == "row" and self.lse == "t"
+            and self.bias == "no" and self.dropout == "f" and self.sink == "f"
+            and self.logits == "f" and self.qscale == "no" and self.skip == "f"
+        )
+
     @property
     def name(self) -> str:
         return (
@@ -334,11 +367,27 @@ class FmhaFwdApiTrait:
             return f"a.seqlen_q <= {self.bm0}"
 
     @property
+    def maskcheck(self) -> str:
+        # In generic-mask builds a finite left window needs a local-mask kernel,
+        # even when its diagonal is aligned to the top left or bottom right.
+        if self.dtype in HCU_FLOAT_MODES and self.arch.name in HCU_FP32_TARGETS:
+            if self.mask == "causal":
+                return f"({get_mask_cpp_check_expr(self.mask)}) && a.window_size_left < 0"
+            if self.mask == "generic":
+                return ("t.mask_type == mask_enum::window_generic || "
+                        "(t.mask_type != mask_enum::no_mask && a.window_size_left >= 0)")
+        return get_mask_cpp_check_expr(self.mask)
+
+    @property
     def skcheck(self) -> str:
         if self.mode == "group":
             return "true/*group mode skpad always true*/"  # group mode only generate spad/skpad == true
         if self.pipeline_tag == "qr_async":
             if self.skpad == "t":
+                # The HCU FP32 padded kernel also covers complete K tiles.
+                # A non-padded specialization, when generated, takes precedence.
+                if self.dtype in HCU_FLOAT_MODES and self.arch.name in HCU_FP32_TARGETS:
+                    return "true"
                 return f"(a.cu_seqlen_k_ptr != nullptr) || (a.seqlen_k == 0 || a.seqlen_k % {self.bn0} != 0)"
             else:
                 return f"(a.cu_seqlen_k_ptr == nullptr) && (a.seqlen_k != 0 && a.seqlen_k % {self.bn0} == 0)"
@@ -357,6 +406,8 @@ class FmhaFwdApiTrait:
 
     @property
     def dcheck(self) -> str:
+        if self.arch.name in HCU_FP32_TARGETS and self.dtype in HCU_FLOAT_MODES:
+            return "a.hdim_q > 0"
         if self.pipeline_tag == "qr_async":
             vec = int((32 * 4) / DTYPE_BITS[self.dtype])
             if self.dpad == "t":
@@ -379,6 +430,8 @@ class FmhaFwdApiTrait:
 
     @property
     def dvcheck(self) -> str:
+        if self.arch.name in HCU_FP32_TARGETS and self.dtype in HCU_FLOAT_MODES:
+            return "a.hdim_v > 0"
         if self.pipeline_tag == "qr_async":
             vec = int((32 * 4) / DTYPE_BITS[self.dtype])
             if self.dvpad == "t":
@@ -567,13 +620,14 @@ class FmhaFwdApiPool:
                     ):
                         inners += FMHA_FWD_API_INNER_DISPATCH.format(
                             F_if=if_(i_trait),
+                            F_launcher="fmha_fp32::forward" if trait.use_online_fp32() else "fmha_fwd_",
                             F_arch=arch,
                             F_mode=MODE_MAP[trait.mode],
                             F_vlayout=LAYOUT_MAP[trait.vlayout],
                             F_pipeline_enum=PIPELINE_ENUM_MAP[trait.pipeline_tag],
                             F_logits=BOOL_MAP[trait.logits],
                             F_mask=get_mask_cpp_type(trait.mask),
-                            F_mask_check=get_mask_cpp_check_expr(trait.mask),
+                            F_mask_check=trait.maskcheck,
                             F_bias_check=BIAS_CHECK_MAP[trait.bias],
                             F_bias=BIAS_MAP[trait.bias],
                             F_lse=BOOL_MAP[trait.lse],
@@ -600,7 +654,7 @@ class FmhaFwdApiPool:
                             F_bk1=trait.bk1,
                             F_bk0max=trait.bk0max,
                             F_hdim=hdim,
-                            F_dtype=FWD_DTYPE_MAP[dtype],
+                            F_dtype=FWD_TRAINING_TYPES[dtype],
                         )
                     per_hdim_case += FMHA_FWD_API_PER_HDIM_CASE.format(
                         F_if=if_(i_hdim),
@@ -695,7 +749,7 @@ class FmhaFwdKernel:
             F_kname=self.name,
             F_arch=self.F_arch,
             F_hdim=self.F_hdim,
-            F_dtype=FWD_DTYPE_MAP[self.F_dtype],
+            F_dtype=FWD_TRAINING_TYPES[self.F_dtype],
             F_bm0=self.F_tile.F_bm0,
             F_bn0=self.F_tile.F_bn0,
             F_bk0=self.F_tile.F_bk0,
@@ -734,6 +788,12 @@ class FmhaFwdKernel:
             F_kernel=self._get_cpp_kernel_class_name(self.F_pipeline.tag),
             F_kargs_creator=self._get_cpp_kargs_creator_func_name(self.F_pipeline.tag),
             F_sink=BOOL_MAP[self.F_pipeline.F_sink],
+            F_unaligned=FMHA_FWD_FP32_UNALIGNED.format(arch=self.F_arch.tag)
+            if self.F_arch.name in HCU_FP32_TARGETS and self.F_dtype in HCU_FLOAT_MODES
+            else "",
+            F_trait_sink=BOOL_MAP[self.F_pipeline.F_sink]
+            if self.F_arch.name in HCU_FP32_TARGETS and self.F_dtype in HCU_FLOAT_MODES
+            else "false",
         )
 
     @property
@@ -1187,6 +1247,8 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
 
     @classmethod
     def supported_dtypes(cls) -> Tuple[str]:
+        if cls.arch.name in HCU_FP32_TARGETS:
+            return cls._DT_FP16_BF16 + cls._DT_FP32
         return cls._DT_FP16_BF16
 
     @classmethod
@@ -1195,54 +1257,45 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
 
     @classmethod
     def get_hdim_tile_size_dict(cls, dtype: str) -> Optional[dict]:
-        if dtype in cls._DT_FP16_BF16:
+        if dtype in cls.supported_dtypes():
+            if dtype == "fp32":
+                # Keep the validated HCU MMAC geometry while setting the total
+                # QK reduction extent for each upstream FP32 head dimension.
+                # D48 is padded to 64 internally because the QK tile is K=32.
+                qk_extents = {
+                    (32, 32): 32,
+                    (48, 48): 64,
+                    (64, 64): 64,
+                    (96, 128): 96,
+                    (128, 128): 128,
+                    # 192 is padded to the next supported Q-load extent.
+                    (192, 192): 256,
+                    (256, 256): 256,
+                }
+                return {
+                    dims: [
+                        FmhaFwdTileSize(
+                            16, 64, 32, 32, 32, qk_extent,
+                            1, 1, 1, 1, 1, 1,
+                            16, 64, 32, 16, 32, 32, -1,
+                        )
+                    ]
+                    for dims, qk_extent in qk_extents.items()
+                }
             return {
-                # HCU MMAC bring-up tile:
-                # gemm0(QK): 16x64x32 non-TransC, gemm1(PV): 16x32x64 TransC.
+                # Existing low-precision HCU tiles.
                 (64, 64): [
                     FmhaFwdTileSize(
-                        16,
-                        64,
-                        32,
-                        32,
-                        64,
-                        64,
-                        1,
-                        1,
-                        1,
-                        1,
-                        1,
-                        1,
-                        16,
-                        64,
-                        32,
-                        16,
-                        32,
-                        64,
-                        -1,
+                        16, 64, 32, 32, 64, 64,
+                        1, 1, 1, 1, 1, 1,
+                        16, 64, 32, 16, 32, 64, -1,
                     )
                 ],
                 (128, 128): [
                     FmhaFwdTileSize(
-                        16,
-                        64,
-                        32,
-                        32,
-                        64,
-                        128,
-                        1,
-                        1,
-                        1,
-                        1,
-                        1,
-                        1,
-                        16,
-                        64,
-                        32,
-                        16,
-                        32,
-                        64,
-                        -1,
+                        16, 64, 32, 32, 64, 128,
+                        1, 1, 1, 1, 1, 1,
+                        16, 64, 32, 16, 32, 64, -1,
                     )
                 ],
             }
@@ -1251,17 +1304,24 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
     def get_pipelines(
         cls, dtype, hdim, hdim_v, receipt, mask_impl
     ) -> List[FmhaFwdPipeline]:
-        if dtype not in cls._DT_FP16_BF16 or (hdim, hdim_v) not in (
-            (64, 64),
-            (128, 128),
-        ):
+        if dtype == "fp32" and receipt not in (800, 801, 802):
+            return []
+        tiles = cls.get_hdim_tile_size_dict(dtype)
+        if not tiles or (hdim, hdim_v) not in tiles:
             return []
 
-        masks = (
-            ("s_no", "s_mask")
-            if mask_impl == "simplified"
-            else ("no", "causal")
-        )
+        if dtype == "fp32":
+            return [
+                FmhaFwdPipeline(
+                    "qr_async", "row", "t", "t", "t", "t", "f", bias, lse, dropout,
+                    "no", mask, "f", "f", sink,
+                )
+                for mask, bias, lse, dropout, sink in itertools.product(
+                    get_mask_map(mask_impl), BIAS_MAP, ("f", "t"), ("f", "t"), ("f", "t")
+                )
+            ]
+
+        masks = ("s_no", "s_mask") if mask_impl == "simplified" else ("no", "causal")
         return [
             FmhaFwdPipeline(
                 "qr_async",
@@ -1699,6 +1759,15 @@ def get_product(receipt: int) -> Product:
             return cond
 
         return Product(name="fp32 only, all variations", rule=fit)
+    # HCU FP32 plus the normal receipt-3 FP16/BF16 coverage.
+    elif receipt == 802:
+
+        def fit(problem_ctx: ProblemContext, kernel_ctx: KernelContext) -> bool:
+            if problem_ctx.dtype != "fp32":
+                return get_product(3)(problem_ctx, kernel_ctx)
+            return get_product(800)(problem_ctx, kernel_ctx)
+
+        return Product(name="HCU fp32 plus receipt 3", rule=fit)
     # fp32 only, minimal set of parameters
     elif receipt == 801:
 
@@ -1732,7 +1801,10 @@ def get_fwd_blobs(
 
     factories = get_factories_for_targets(targets, get_factory)
 
-    for factory, dtype in ((f, t) for f in factories for t in f.supported_dtypes()):
+    receipt, choices = training_choices(factories, receipt, lambda f: f.supported_dtypes())
+    for factory, dtype, mode_key in choices:
+        if receipt == 802 and dtype == "fp32" and factory.arch.name not in HCU_FP32_TARGETS:
+            continue
         d = factory.get_hdim_tile_size_dict(dtype)
         # for hdim_str, mode, mask, bias, lse in itertools.product(d.keys(), MODE_MAP.keys(), MASK_MAP.keys(), ["t", "f"], ["t", "f"]):
         for ((hdim, hdim_v), tiles), mode in itertools.product(
@@ -1762,6 +1834,7 @@ def get_fwd_blobs(
                     continue
 
                 k = create_kernel(factory.arch, problem_ctx, kernel_ctx)
+                k.F_dtype = mode_key
                 if kernel_filter != "":
                     if not fnmatch.fnmatch(k.name, kernel_filter):
                         continue
@@ -1789,6 +1862,8 @@ def write_fwd_api(
     content = "".join(
         [
             FMHA_FWD_API_HEADER,
+            '#include "fmha_fwd_fp32_online.hpp"\n'
+            if api_pool.get_num_traits(FmhaFwdApiTrait.use_online_fp32) else "",
             api_pool.render("fmha_fwd_v2", filter_fn=accept_only_v2),
             api_pool.render("fmha_fwd_v3", filter_fn=accept_only_v3),
             FMHA_FWD_API_FOOTER,

@@ -10,7 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Tuple, Dict, Literal, Any
 
-from codegen.arch import ArchTrait, get_factories_for_targets, get_hcu_arch_tag
+from codegen.arch import (
+    HCU_FLOAT_MODES, HCU_FP32_TARGETS, ArchTrait, training_choices,
+    get_factories_for_targets, get_hcu_arch_tag,
+)
 from codegen.cmake_config import GEN_DIR
 from codegen.cpp_symbol_map import (
     get_mask_check_map,
@@ -24,6 +27,9 @@ from codegen.cpp_symbol_map import (
     BOOL_MAP,
 )
 from codegen.utils import check_duplicates_and_paddings, if_, indent, update_file
+
+# Do not expose this mode to separate cache APIs.
+BWD_TRAINING_TYPES = {**BWD_DTYPE_MAP, "tf32": "FmhaBwdTf32"}
 
 
 FMHA_BWD_KERNEL_HEADER = """// SPDX-License-Identifier: MIT
@@ -77,7 +83,8 @@ using fmha_bwd_trait_{F_idx} = ck_tile::TileFmhaBwdTraits<{F_dpad},
                                                        {F_dvpad},
                                                        {F_bias},
                                                        {F_dbias},
-                                                       {F_occupancy}>;
+                                                       {F_occupancy},
+                                                       std::is_same_v<{F_dtype}, FmhaBwdTf32>>;
 using fmha_mask_{F_idx}      = {F_mask};
 using fmha_dropout_{F_idx}   = {F_dropout};
 
@@ -100,7 +107,7 @@ using fmha_bwd_pipeline_problem_{F_idx} = ck_tile::BlockFmhaBwdPipelineProblem<
     fmha_bwd_shape_{F_idx},
     {F_mode},
     {F_deterministic},
-    fmha_mask_{F_idx},
+    {F_pipeline_mask},
     fmha_dropout_{F_idx},
     fmha_bwd_trait_{F_idx}>; // HCU移植: 旧 BlockFmhaBwdPipelineProblem 无 kUseTrLoad 模板参，去掉 trload 实参
 
@@ -150,14 +157,14 @@ float fmha_bwd_dq_dk_dv_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>(const ck_tile::st
 {{
     using k_ = fmha_bwd_dq_dk_dv_kernel_{F_idx};
     if(s.log_level_ > 0)
-        std::cout << ", " << k_::GetName() << std::flush;
+        std::cout << ", " << k_::GetName(fmha_bwd_trait_{F_idx}::kUseTF32) << std::flush;
     auto [kargs, grids]                    = fmha_bwd_dq_dk_dv_create_kargs_and_grids<k_>(a);
     const dim3 blocks                      = k_::BlockSize();
     constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
     // HCU移植: 旧 kernel 头无 kNeedsKernelPrezeroDqAcc / DqAccPrezeroKernel 内核预清零路径，
     //          dq_acc 预清零交由 launcher (fmha_bwd.hpp) 负责，这里直接单 kernel launch。
     return ck_tile::launch_kernel(
-        s, ck_tile::make_kernel<CK_TILE_MAX_THREAD_PER_BLOCK, kBlockPerCu, {F_arch.tag}>(k_{{}}, grids, blocks, 0, kargs));
+        s, ck_tile::make_kernel<{F_max_threads}, kBlockPerCu, {F_arch.tag}>(k_{{}}, grids, blocks, 0, kargs));
 }}
 
 template <>
@@ -168,7 +175,7 @@ void fmha_bwd_dq_dk_dv_oneshot_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>(const ck_t
     const dim3 blocks                      = k_::BlockSize();
     constexpr ck_tile::index_t kBlockPerCu = k_::kBlockPerCu;
     // HCU移植: 同上，去掉内核预清零分支。
-    ck_tile::make_kernel<CK_TILE_MAX_THREAD_PER_BLOCK, kBlockPerCu, {F_arch.tag}>(k_{{}}, grids, blocks, 0, kargs)(
+    ck_tile::make_kernel<{F_max_threads}, kBlockPerCu, {F_arch.tag}>(k_{{}}, grids, blocks, 0, kargs)(
         ck_tile::stream_config{{s.stream_id_}});
 }}
 
@@ -193,11 +200,13 @@ size_t fmha_bwd_dq_dk_dv_dq_ws_host_size_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>(
 template <>
 size_t fmha_bwd_dq_dk_dv_dq_ws_device_upper_bound_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>(
     ck_tile::index_t /*max_batch*/, ck_tile::index_t hdim_q, ck_tile::index_t nhead_q,
-    ck_tile::index_t total_seqlen_q_padded, ck_tile::index_t /*max_seqlen_k*/)
+    ck_tile::index_t total_seqlen_q_padded, ck_tile::index_t max_seqlen_k)
 {{
-    // dq_acc: fp32, [total_seqlen_q_padded, nhead_q, hdim_q] 布局上界（非确定性单 split）。
-    return static_cast<size_t>(total_seqlen_q_padded) * static_cast<size_t>(nhead_q) *
-           static_cast<size_t>(hdim_q) * sizeof(float);
+    // Deterministic kernels write one dQ partial per K tile for ordered reduction.
+    size_t splits = 1;
+    if constexpr({F_deterministic})
+        splits = (static_cast<size_t>(max_seqlen_k) + {F_bn0} - 1) / {F_bn0};
+    return static_cast<size_t>(total_seqlen_q_padded) * nhead_q * hdim_q * sizeof(float) * splits;
 }}
 
 template <>
@@ -212,14 +221,14 @@ size_t fmha_bwd_dq_dk_dv_dq_prepare_ws_host_<dq_dk_dv_trait_{F_idx}, {F_arch.tag
 template <>
 bool fmha_bwd_dq_dk_dv_needs_zero_dq_acc_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>()
 {{
-    return true;
+    return !std::is_base_of_v<FmhaBwdFp32, {F_dtype}>;
 }}
 
 template <>
 std::string fmha_bwd_dq_dk_dv_get_name_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>()
 {{
     using k_ = fmha_bwd_dq_dk_dv_kernel_{F_idx};
-    return k_::GetName();
+    return k_::GetName(fmha_bwd_trait_{F_idx}::kUseTF32);
 }}
 
 #endif // !defined(__HIP_DEVICE_COMPILE__) || ({F_arch.preprocessor_check})
@@ -227,7 +236,10 @@ std::string fmha_bwd_dq_dk_dv_get_name_<dq_dk_dv_trait_{F_idx}, {F_arch.tag}>()
 
 FMHA_BWD_API_FILENAME = "fmha_bwd_api.cpp"
 FMHA_BWD_API = """
-fmha_bwd_launcher::fmha_bwd_launcher(const fmha_bwd_traits& t){{
+fmha_bwd_launcher::fmha_bwd_launcher(const fmha_bwd_traits& t)
+    : fmha_bwd_launcher(t, size_t{{256}} << 20) {{}}
+
+fmha_bwd_launcher::fmha_bwd_launcher(const fmha_bwd_traits& t, [[maybe_unused]] size_t fp32_ds_budget){{
     [[maybe_unused]] const std::string device_name = ck_tile::get_device_name();
 {F_launcher}
 }}
@@ -266,7 +278,7 @@ FMHA_BWD_API_INNER_DISPATCH_RUN = """
 }}
 """
 FMHA_BWD_API_INNER_DISPATCH_LAUNCHER = """
-    this->init<dot_do_o_trait_, dq_dk_dv_trait_, std::conditional_t<{F_convert_dq_enabled}, convert_dq_trait_, void>, {F_arch.tag}>(t);
+    this->init<dot_do_o_trait_, dq_dk_dv_trait_, std::conditional_t<{F_convert_dq_enabled}, convert_dq_trait_, void>, {F_arch.tag}>(t, fp32_ds_budget);
     return;
 }}
 """
@@ -309,6 +321,7 @@ class FmhaBwdDQDKDVTileSize:
     F_wk1: int  # warp size along k in gemm1/gemm3
     F_occupancy: int  # occupancy
     max_seq_q: int = 0
+    max_seq_k: int = 0  # optional K-length dispatch bound for tuned small-sequence tiles
 
     @property
     def name(self) -> str:
@@ -339,11 +352,20 @@ class FmhaBwdDQDKDVKernel:
 
     @property
     def template(self) -> str:
+        # The launcher receives the alignment in its traits, but only learns
+        # the window bounds from the run arguments. Both t: and b: may have a
+        # finite left edge. Preserve the distinct API traits for mc and mg.
+        pipeline_mask = f"fmha_mask_{self.F_idx}"
+        if self.F_arch.name in HCU_FP32_TARGETS and self.F_dtype in HCU_FLOAT_MODES and self.F_mask == "causal":
+            pipeline_mask = get_mask_map(self.mask_impl)["generic"]
         return FMHA_BWD_KERNEL_HEADER + FMHA_BWD_DQ_DK_DV_KERNEL_BODY.format(
             F_idx=self.F_idx,
             F_arch=self.F_arch,
             F_hdim=self.F_hdim,
-            F_dtype=BWD_DTYPE_MAP[self.F_dtype],
+            F_dtype=BWD_TRAINING_TYPES[self.F_dtype],
+            # A pessimistic 768-thread bound severely limits VGPRs for D128.
+            F_max_threads=("k_::kBlockSize" if self.F_arch.name in HCU_FP32_TARGETS and self.F_dtype in HCU_FLOAT_MODES
+                           else "CK_TILE_MAX_THREAD_PER_BLOCK"),
             F_bm0=self.F_tile.F_bm0,
             F_bn0=self.F_tile.F_bn0,
             F_bk0=self.F_tile.F_bk0,
@@ -375,6 +397,7 @@ class FmhaBwdDQDKDVKernel:
             F_dropout=DROPOUT_MAP[self.F_dropout],
             F_occupancy=self.F_tile.F_occupancy,
             F_mask=get_mask_map(self.mask_impl)[self.F_mask],
+            F_pipeline_mask=pipeline_mask,
             F_mode=MODE_MAP[self.F_mode],
             F_deterministic=BOOL_MAP[self.F_deterministic],
             F_trload=BOOL_MAP[self.F_trload],
@@ -502,12 +525,12 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
 
     @classmethod
     def get_dropout_types(cls, receipt):
-        if cls.arch.name in ("gfx936", "gfx938") and receipt != 3:
+        if cls.arch.name in ("gfx936", "gfx938") and receipt not in (3, 802):
             return ["no", "dropout_rp", "dropout_rp_storerandval"]
         return ["no", "dropout_ld", "dropout_ld_storerandval"]
 
-    @staticmethod
-    def get_dq_dk_dv_tiles(dtype: str, tr_load: str) -> List[FmhaBwdDQDKDVTileSize]:
+    @classmethod
+    def get_dq_dk_dv_tiles(cls, dtype: str, tr_load: str) -> List[FmhaBwdDQDKDVTileSize]:
         # HCU移植: HCU MMAC 使用 16x16x32 (K=32) 和 16x16x16 (K=16) warp tile。
         # 上游 gfx9 的 d128 tile 的 bk2=16，但 G2 warp K=min(32,bk4)=32，
         # 导致 KIter=16/32=0.5 无效。此外 pipeline 约束 kM0==kK1, kM0==kK3，
@@ -515,6 +538,20 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
         # 此处提供 HCU 兼容的 tile 集合。
         if tr_load == "t":
             return []
+        if dtype == "fp32" and cls.arch.name in HCU_FP32_TARGETS:
+            # The two-wave tile keeps more blocks in flight for short K even
+            # when Q is too long for the independent-output specialization.
+            base = super().get_dq_dk_dv_tiles(dtype, tr_load)
+            small_k = []
+            for d in (64, 128):
+                small_k.append(
+                    FmhaBwdDQDKDVTileSize(
+                        16, 32, d, 16, d, 16, 16, d, d,
+                        1, 2, 1, 1, 2, 1, 1, 2, 1,
+                        16, 16, 16, 16, 16, 16, 1, max_seq_k=64,
+                    )
+                )
+            return sorted(small_k + base, key=lambda tile: tile.F_bhdq)
         if dtype in ["fp16", "bf16", "bf16_fp32kv"]:
             return [
                 #                     bm0  bn0  bk0  bk1  bk2  bk3  bk4 bhdq bhdv
@@ -528,8 +565,9 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
             ]  # fmt: skip
         return []
 
-    @staticmethod
+    @classmethod
     def supports_trait_combo(
+        cls,
         dtype: str,
         tr_load: str,
         mode: str,
@@ -542,6 +580,9 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
         dvpad: int,
         deterministic: str,
     ) -> bool:
+        if dtype == "fp32":
+            return (cls.arch.name in HCU_FP32_TARGETS and tr_load == "f" and dpad == dvpad
+                    and spad1d == "t" and dpad in (0, 1))
         #   在最小 batch/no-pad/no-dropout 闭包基础上放开
         #   - mask: s_no / s_mask（simplified mask，含 causal top-left/bottom-right）
         #   - dropout: receipt 3 从 FWD randval 缓冲读取，集成 receipt 重放 seed/offset。
@@ -755,7 +796,7 @@ class FmhaBwdOGradDotOKernel:
             F_idx=self.F_idx,
             F_arch=self.F_arch,
             F_hdim=self.F_hdim,
-            F_dtype=BWD_DTYPE_MAP[self.F_dtype],
+            F_dtype=BWD_TRAINING_TYPES[self.F_dtype],
             F_bm0=self.F_bm0,
             F_spad=BOOL_MAP[self.F_spad],
             F_dvpad=BOOL_MAP[self.F_dvpad],
@@ -881,7 +922,7 @@ class FmhaBwdConvertQGradKernel:
             F_idx=self.F_idx,
             F_arch=self.F_arch,
             F_hdim=self.F_hdim,
-            F_dtype=BWD_DTYPE_MAP[self.F_dtype],
+            F_dtype=BWD_TRAINING_TYPES[self.F_dtype],
             F_bm0=self.F_bm0,
             F_bn0=self.F_bn0,
             F_spad=BOOL_MAP[self.F_spad],
@@ -991,13 +1032,18 @@ class FmhaBwdApiTrait:
 
     @property
     def extra_cond(self) -> str:
+        conditions = []
         if self.tr_load == "t" and self.tile.max_seq_q == 0 and self.tile.F_bn0 == 128 and self.tile.F_bhdq == 128:
-            if self.mode == "group":
-                return " && (t.max_seqlen_k <= 256)"
-            else:
-                return " && (t.seqlen_k <= 256)"
-        else:
-            return ""
+            conditions.append(
+                "t.max_seqlen_k <= 256" if self.mode == "group" else "t.seqlen_k <= 256"
+            )
+        if self.tile.max_seq_k != 0:
+            conditions.append(
+                f"t.max_seqlen_k <= {self.tile.max_seq_k}"
+                if self.mode == "group"
+                else f"t.seqlen_k <= {self.tile.max_seq_k}"
+            )
+        return "".join(f" && ({condition})" for condition in conditions)
 
     @property
     def dot_do_o_kernel(self) -> FmhaBwdOGradDotOKernel:
@@ -1053,7 +1099,9 @@ class FmhaBwdApiTrait:
             F_hdim=self.hdim,
             F_dtype=self.dtype,
             F_bm0=M0_1D,
-            F_bn0=self.tile.F_bn0,
+            # Only deterministic conversions use the K tile to count splits.
+            F_bn0=(M0_1D if self.dtype in HCU_FLOAT_MODES and self.arch.name in HCU_FP32_TARGETS
+                   and self.deterministic == "f" else self.tile.F_bn0),
             F_spad=self.spad1d,
             F_dpad=F_dpad,
             F_mode=self.mode,
@@ -1096,7 +1144,7 @@ class FmhaBwdApiPool:
                 F_dcheck=trait.dcheck,
                 F_dvcheck=trait.dvcheck,
                 F_hdim=trait.hdim,
-                F_dtype=BWD_DTYPE_MAP[trait.dtype],
+                F_dtype=BWD_TRAINING_TYPES[trait.dtype],
                 F_spad1d=BOOL_MAP[trait.spad1d],
                 F_dpad=trait.dpad,
                 F_dvpad=trait.dvpad,
@@ -1186,17 +1234,19 @@ def get_bwd_blobs(
     gen_convert_dq: Dict[FmhaBwdConvertQGradKernel, Literal[True]] = OrderedDict()
     api_pool = FmhaBwdApiPool(mask_impl)
 
-    for factory, dtype, tr_load in itertools.product(
-        factories, BWD_DTYPE_MAP.keys(), ["t", "f"]
-    ):
+    receipt, choices = training_choices(factories, receipt, lambda _: BWD_DTYPE_MAP)
+    for (factory, dtype, mode_key), tr_load in itertools.product(choices, ["t", "f"]):
+        if receipt == 802 and dtype == "fp32" and factory.arch.name not in HCU_FP32_TARGETS:
+            continue
         if dtype == "bf16_fp32kv" and (
             receipt != 4 or factory.arch.name not in ("gfx936", "gfx938")
         ):
             continue
         tiles: Any = factory.get_dq_dk_dv_tiles(dtype, tr_load)
-        spad1d_options = ["f", "t"]
-        dpad_options = itertools.product(*([[0, 8, 1]] * 2))
+        hcu_fp32 = dtype == "fp32" and factory.arch.name in HCU_FP32_TARGETS
+        dpad_options = [(0, 0), (1, 1)] if hcu_fp32 else itertools.product([0, 8, 1], repeat=2)
         tf = ["t", "f"]
+        dropout_types = factory.get_dropout_types(800 if hcu_fp32 else receipt)
         for tile, mode, mask, bias, dbias, dropout, spad1d, (
             dpad,
             dvpad,
@@ -1206,8 +1256,8 @@ def get_bwd_blobs(
             get_mask_map(mask_impl).keys(),
             BIAS_MAP.keys(),
             tf,
-            factory.get_dropout_types(receipt),
-            spad1d_options,
+            dropout_types,
+            ("t",) if hcu_fp32 else ("f", "t"),
             dpad_options,
             tf,
         ):
@@ -1215,6 +1265,9 @@ def get_bwd_blobs(
                 "tile must be FmhaBwdDQDKDVTileSize"
             )
             hdim = tile.F_bhdq
+            # A single deterministic conversion must have a unique split width.
+            if tile.max_seq_k and (deterministic == "t" or mode == "group" or dpad or dropout != "no" or bias != "no"):
+                continue
             if (mode == "group") and (spad1d == "f"):
                 continue
             if ("no" not in mask) and tile.max_seq_q != 0:
@@ -1254,7 +1307,7 @@ def get_bwd_blobs(
                 arch=factory.arch,
                 idx=0,
                 hdim=hdim,
-                dtype=dtype,
+                dtype=mode_key,
                 mode=mode,
                 tile=tile,
                 mask=mask,
@@ -1284,7 +1337,7 @@ def get_bwd_blobs(
                 cond &= dpad == dvpad
                 if not cond:
                     continue
-            elif receipt == 3:
+            elif receipt == 3 or (receipt == 802 and not hcu_fp32):
                 cond = dtype in ["fp16", "bf16"]
                 cond &= bias in ["no", "alibi"]
                 cond &= dpad == dvpad
@@ -1327,7 +1380,7 @@ def get_bwd_blobs(
                     continue
 
             # fp32 only, all variations
-            if receipt == 800:
+            if receipt == 800 or (receipt == 802 and hcu_fp32):
                 cond = dtype == "fp32"
                 cond &= dpad == dvpad
                 if not cond:
