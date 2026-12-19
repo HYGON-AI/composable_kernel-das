@@ -663,7 +663,8 @@ class FmhaFwdApiPool:
                         F_inner_dispatch=indent(inners),
                     )
                 per_dtypes += FMHA_FWD_API_PER_DTYPE.format(
-                    F_if=if_(i_dtype), F_dtype=dtype, F_hdim_case=indent(per_hdim_case)
+                    F_if=if_(i_dtype), F_dtype=dtype,
+                    F_hdim_case=indent(arch.guard_tf32_dispatch(dtype, per_hdim_case)),
                 )
             per_arch += FMHA_FWD_API_PER_ARCH.format(
                 F_if=if_(i_arch),

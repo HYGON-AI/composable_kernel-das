@@ -6,6 +6,8 @@
 Run with python -B test_hcu_codegen.py. This tests generated source contracts;
 it does not claim numerical support for the extended attention pipelines.
 """
+import shutil
+import subprocess
 import unittest
 from dataclasses import replace
 
@@ -215,6 +217,27 @@ class HcuCodegenTest(unittest.TestCase):
                 _, dot, bwd, convert = fmha_bwd.get_bwd_blobs(
                     targets, '', receipt, 'simplified', [-1])
                 self.assertFalse(fwd or dot or bwd or convert)
+
+    @unittest.skipUnless(shutil.which('cpp'), 'requires a C preprocessor')
+    def test_tf32_dispatch_in_multi_target_build(self):
+        targets = ['gfx936', 'gfx938', 'gfx946']
+        fwd, _ = fmha_fwd.get_fwd_blobs(targets, '', 812, [64], 'simplified')
+        bwd, *_ = fmha_bwd.get_bwd_blobs(targets, '', 812, 'simplified', [64])
+        # Preprocess just the dispatch, without requiring HIP headers or a GPU.
+        source = fwd.render('fmha_fwd_v2') + bwd.api
+        source = '\n'.join(line for line in source.splitlines() if not line.startswith('#include'))
+
+        def preprocess(*flags):
+            return subprocess.run(['cpp', '-P', '-x', 'c++', *flags, '-'], input=source,
+                                  text=True, check=True, stdout=subprocess.PIPE).stdout
+
+        host = preprocess()
+        for target in targets:
+            with self.subTest(target=target):
+                device = preprocess('-D__HIP_DEVICE_COMPILE__', f'-D__{target}__')
+                for op in ('Fwd', 'Bwd'):
+                    self.assertIn(f'Fmha{op}Tf32', host)
+                    self.assertEqual(f'Fmha{op}Tf32' in device, target != 'gfx946')
 
     def test_online_forward_is_limited_to_hcu_fp32_training(self):
         for target in ("gfx936", "gfx938"):

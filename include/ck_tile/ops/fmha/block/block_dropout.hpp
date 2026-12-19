@@ -6,7 +6,6 @@
 #pragma once
 
 #include "ck_tile/core.hpp"
-#include "ck_tile/ops/fmha/pipeline/block_fmha_pipeline_reduce.hpp"
 // [HCU移植] 由上游 MFMA 头改为 HCU MMAC 头。dropout 随机数布局不再硬编码 MFMA SwizzleA 编码，
 // 改为从实际 warp gemm 的 WG::CWarpDstrEncoding 通用推导（见下方 RandValBlockInnerPartDstrEncoding），
 // 以保证 fwd/bwd 随机数布局与所用 MMAC warp gemm 一致。
@@ -831,8 +830,12 @@ struct BlockDropoutBwdReplayHcu
                     get_x_indices_from_distributed_indices(p.get_tile_distribution(), idx);
                 const auto m = start_m + coord.at(number<0>{});
                 const auto n = start_n + coord.at(number<1>{});
-                // Replay the forward QK layout, including basic FP32 on gfx938.
-                constexpr bool lit_lts = fmha_use_lit_lts<typename BlockGemm::ADataType>;
+                // Only gfx938 replays the 16-bit LitLts layout. FP32/TF32 use basic MMAC.
+#if defined(__gfx938__)
+                constexpr bool lit_lts = !std::is_same_v<typename BlockGemm::ADataType, float>;
+#else
+                constexpr bool lit_lts = false;
+#endif
                 const auto lane = lit_lts ? n % 16 + 16 * ((m % 16) / 4) : m % 16 + 16 * (n % 4);
                 const auto byte = lit_lts ? (m % 4) * 4 + (n % 64) / 16 : (n % 64) / 4;
                 const unsigned long long subsequence =

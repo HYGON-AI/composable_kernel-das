@@ -792,17 +792,12 @@ struct WarpGemmAttributeMmacImplF32F32F32M16N16K8
 struct WarpGemmAttributeMmacImplTF32TF32F32M16N16K8
     : WarpGemmAttributeMmacImplF32F32F32M16N16K8
 {
+#if defined(__gfx936__) || defined(__gfx938__)
     CK_TILE_DEVICE void operator()(CVecType& c, const AVecType& a, const BVecType& b) const
     {
-#if defined(__gfx936__) || defined(__gfx938__)
         using Bits = ext_vector_t<int, 2>;
         c = __builtin_hcu_mmac_f32_16x16x8_tf32(
             __builtin_bit_cast(Bits, a), __builtin_bit_cast(Bits, b), c);
-#else
-        ignore = a;
-        ignore = b;
-        ignore = c;
-#endif
     }
 
     CK_TILE_DEVICE CVecType operator()(const AVecType& a, const BVecType& b) const
@@ -811,6 +806,14 @@ struct WarpGemmAttributeMmacImplTF32TF32F32M16N16K8
         operator()(c, a, b);
         return c;
     }
+#elif !defined(__HIP_DEVICE_COMPILE__)
+    // The host pass only needs declarations to type-check kernel launchers.
+    CK_TILE_DEVICE_EXTERN void operator()(CVecType&, const AVecType&, const BVecType&) const;
+    CK_TILE_DEVICE_EXTERN CVecType operator()(const AVecType&, const BVecType&) const;
+#else
+    CK_TILE_DEVICE void operator()(CVecType&, const AVecType&, const BVecType&) const = delete;
+    CK_TILE_DEVICE CVecType operator()(const AVecType&, const BVecType&) const = delete;
+#endif
 };
 
 template <bool UseTF32>

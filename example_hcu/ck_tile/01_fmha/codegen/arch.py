@@ -50,6 +50,13 @@ class ArchTrait:
         if self.filename_suffix is None:
             object.__setattr__(self, "filename_suffix", f"_{self.name}")
 
+    def guard_tf32_dispatch(self, dtype: str, body: str) -> str:
+        # A runtime device-name check cannot prevent a different device pass
+        # from instantiating inline TF32 kernels in a multi-target build.
+        if dtype != "tf32":
+            return body
+        return f"#if !defined(__HIP_DEVICE_COMPILE__) || ({self.preprocessor_check})\n{body}#endif\n"
+
 
 def get_factories_for_targets(
     targets: List[str], get_factory: Callable[[str], Any]

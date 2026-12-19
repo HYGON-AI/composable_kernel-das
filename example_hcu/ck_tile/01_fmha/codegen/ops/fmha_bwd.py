@@ -247,7 +247,8 @@ fmha_bwd_launcher::fmha_bwd_launcher(const fmha_bwd_traits& t, [[maybe_unused]] 
 
 // Prefer to use launcher. Leave fmha_bwd here for backward compatibility.
 template <>
-float fmha_bwd<2>(const fmha_bwd_traits& t, fmha_bwd_args a, const ck_tile::stream_config& s){{
+float fmha_bwd<2>(const fmha_bwd_traits& t, [[maybe_unused]] fmha_bwd_args a,
+                  [[maybe_unused]] const ck_tile::stream_config& s){{
     [[maybe_unused]] const std::string device_name = ck_tile::get_device_name();
     float r = -1;
 {F_dispatch}
@@ -1192,7 +1193,8 @@ class FmhaBwdApiPool:
                         if_i=i_hdim, F_cond=self.hdim_cond(hdim), F_body=inners[variant]
                     )
                 per_dtypes += FMHA_BWD_API_COND_STATEMENT(
-                    if_i=i_dtype, F_cond=self.dtype_cond(dtype), F_body=per_hdim_case
+                    if_i=i_dtype, F_cond=self.dtype_cond(dtype),
+                    F_body=arch.guard_tf32_dispatch(dtype, per_hdim_case),
                 )
             per_arch += FMHA_BWD_API_COND_STATEMENT(
                 if_i=i_arch, F_cond=arch.device_name_check, F_body=per_dtypes
