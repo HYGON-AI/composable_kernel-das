@@ -27,6 +27,14 @@ template <typename AType,
 struct WarpGemmMmacDispatcher;
 
 // clang-format off
+// FP32 block GEMMs used by gfx936 FMHA backward.
+template<>
+struct WarpGemmMmacDispatcher<float, float, float, 16, 16, 16, false, 1, 1, 1, 1>
+{
+    using Type = WarpGemmImpl<WarpGemmAttributeMmacIterateK<
+        WarpGemmAttributeMmacImplF32F32F32M16N16K8, 1, 1, 1, 1, 2>>;
+};
+
 // fp16
 template<> struct WarpGemmMmacDispatcher<half_t, half_t, float, 32, 32, 16, false, 2, 2, 1, 1> { using Type = WarpGemmMmacF16F16F32_WT32x32x16_MR2NR2MI1NI1; };
 template<> struct WarpGemmMmacDispatcher<half_t, half_t, float, 32, 32, 16, false, 1, 1, 2, 2> { using Type = WarpGemmMmacF16F16F32_WT32x32x16_MR1NR1MI2NI2; };

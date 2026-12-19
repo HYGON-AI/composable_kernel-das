@@ -787,6 +787,40 @@ struct WarpGemmAttributeMmacImplF32F32F32M16N16K8
     }
 };
 
+// gfx936/gfx938 TF32 MMAC uses the same lanes and FP32 registers as FP32.
+// The instruction truncates the operands; do not convert the accumulator.
+struct WarpGemmAttributeMmacImplTF32TF32F32M16N16K8
+    : WarpGemmAttributeMmacImplF32F32F32M16N16K8
+{
+#if defined(__gfx936__) || defined(__gfx938__)
+    CK_TILE_DEVICE void operator()(CVecType& c, const AVecType& a, const BVecType& b) const
+    {
+        using Bits = ext_vector_t<int, 2>;
+        c = __builtin_hcu_mmac_f32_16x16x8_tf32(
+            __builtin_bit_cast(Bits, a), __builtin_bit_cast(Bits, b), c);
+    }
+
+    CK_TILE_DEVICE CVecType operator()(const AVecType& a, const BVecType& b) const
+    {
+        CVecType c{};
+        operator()(c, a, b);
+        return c;
+    }
+#elif !defined(__HIP_DEVICE_COMPILE__)
+    // The host pass only needs declarations to type-check kernel launchers.
+    CK_TILE_DEVICE_EXTERN void operator()(CVecType&, const AVecType&, const BVecType&) const;
+    CK_TILE_DEVICE_EXTERN CVecType operator()(const AVecType&, const BVecType&) const;
+#else
+    CK_TILE_DEVICE void operator()(CVecType&, const AVecType&, const BVecType&) const = delete;
+    CK_TILE_DEVICE CVecType operator()(const AVecType&, const BVecType&) const = delete;
+#endif
+};
+
+template <bool UseTF32>
+using WarpGemmAttributeMmacF32 = std::conditional_t<UseTF32,
+                                                  WarpGemmAttributeMmacImplTF32TF32F32M16N16K8,
+                                                  WarpGemmAttributeMmacImplF32F32F32M16N16K8>;
+
 // FP32
 // C transposed (operand swap, matching the conv TransC iterators like F16 TransCLegacy)
 struct WarpGemmAttributeMmacImplF32F32F32M16N16K8TransC

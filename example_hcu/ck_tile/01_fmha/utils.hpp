@@ -1,5 +1,7 @@
 // Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Modified by Hygon Information Technology Co., Ltd.
 
 #pragma once
 
@@ -258,7 +260,7 @@ std::enable_if_t<std::is_integral_v<Int>> iota_shuffle(RandomAccessIterator firs
 
 namespace ck_tile
 {
-template <typename RandValOutputDataType>
+template <bool ReplayHcu = false, typename RandValOutputDataType>
 CK_TILE_HOST void reference_batched_dropout_randval(
     HostTensor<RandValOutputDataType>& randval_b_m_n,
     ck_tile::index_t batch,
@@ -267,8 +269,24 @@ CK_TILE_HOST void reference_batched_dropout_randval(
 {
     const ck_tile::index_t nheads = static_cast<ck_tile::index_t>(randval_b_m_n.get_length(0));
     randval_b_m_n.ForEach([&](auto& self, const auto& idx) {
-        self(idx) = static_cast<RandValOutputDataType>(LogicalDropoutRandomGenerator::randval(
-            drop_seed, drop_offset, batch * nheads + idx[0], idx[1], idx[2]));
+        const uint64_t batch_head = batch * nheads + idx[0];
+        if constexpr(ReplayHcu)
+        {
+            // FP32 qr_async assigns 16 interleaved scores of each 16x64 QK tile
+            // to a lane. The Philox subsequence is the logical tile coordinate.
+            const uint64_t row  = idx[1];
+            const uint64_t col  = idx[2];
+            const uint64_t lane = row % 16 + 16 * (col % 4);
+            const uint64_t tile = row / 16 | ((col / 64) << 32);
+            alignas(uint32_t) uint8_t values[16];
+            philox{drop_seed, drop_offset + batch_head * 64 + lane}.get_random_16x8(values, tile);
+            self(idx) = static_cast<RandValOutputDataType>(values[(col % 64) / 4]);
+        }
+        else
+        {
+            self(idx) = static_cast<RandValOutputDataType>(LogicalDropoutRandomGenerator::randval(
+                drop_seed, drop_offset, batch_head, idx[1], idx[2]));
+        }
     });
 }
 } // namespace ck_tile

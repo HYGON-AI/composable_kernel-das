@@ -12,7 +12,7 @@
 auto create_args(int argc, char* argv[])
 {
     ck_tile::ArgParser arg_parser;
-    arg_parser.insert("v", "1", "0:no validation, 2:cpu validation, 2:gpu validation(experimental)")
+    arg_parser.insert("v", "1", "0:no validation, 1:cpu validation, 2:gpu validation(experimental)")
         .insert("mode", "0", "kernel mode. 0:batch, 1:group")
         .insert("b", "2", "batch size")
         .insert("h", "8", "num of head, for q")
@@ -67,13 +67,14 @@ auto create_args(int argc, char* argv[])
                 "n or 0, no bias\n"
                 "e(lementwise) or 1, elementwise bias with 1*1*s*s. e:1, 1*h*s*s. e:2, b*h*s*s\n"
                 "a(libi) or 2, alibi with 1*h. a:1, b*h")
-        .insert("prec", "fp16", "data type: fp32/fp16/bf16/fp8/fp8bf16/fp8fp32")
+        .insert("prec", "fp16", "precision: fp32/tf32/fp16/bf16/fp8/fp8bf16/fp8fp32")
+        .insert("pack_gqa", "1", "fold contiguous FP32/TF32 GQA query heads into the sequence dimension")
         .insert("mask",
                 "0",
                 "0: no mask, 1: top-left(same as 't'), 2:bottom-right(same as 'b')\n"
                 "'t', top-left causal mask, 'b', bottom-r causal mask\n"
-                "'t:l,r', top-left sliding window attn(swa) with FA style left right size\n"
-                "'b:l,r', bottom-r sliding window attn(swa) with FA style left right size\n"
+                "'t:l,r[,sink]', top-left sliding window with optional retained KV prefix\n"
+                "'b:l,r[,sink]', bottom-right sliding window with optional retained KV prefix\n"
                 "'xt:window_size', xformer style masking from top-left, window_size negative is "
                 "causal, positive is swa\n"
                 "'xb:window_size', xformer style masking from bottom-r, window_size negative is "
@@ -114,6 +115,11 @@ auto create_args(int argc, char* argv[])
         .insert("repeat", "20", "number of iterations to benchmark the kernel")
         .insert("json", "0", "0: No Json, 1: Dump Results in Json format")
         .insert("jsonfile", "fmha_fwd.json", "json file name to dump results")
+        .insert("rerun", "0", "with -v=1, rerun N times on NaN outputs and check O/LSE bitwise")
+        .insert("graph",
+                "0",
+                "capture N forward calls in a HIP graph and time replay per call; with -v=1, "
+                "check replayed O/LSE bitwise")
         .insert("q_eff_lens",
                 "",
                 "Batch-mode only: per-batch effective seqlen for Q (exclude PAD).\n"
@@ -122,7 +128,7 @@ auto create_args(int argc, char* argv[])
                 "",
                 "Batch-mode only: per-batch effective seqlen for KV (exclude PAD).\n"
                 "Comma-separated list of length 'b'. If empty, no override.")
-        .insert("init_sink", "0", "value to init the output tensor sink value for validation");
+        .insert("init_sink", "0", "1 to add a per-head learnable softmax sink");
 
     bool result = arg_parser.parse(argc, argv);
     return std::make_tuple(result, arg_parser);
@@ -215,7 +221,11 @@ auto run(const ck_tile::ArgParser& arg_parser)
                                         do_validation,
                                         init_sink_value,
                                         stream_config,
-                                        json);
+                                        json,
+                                        arg_parser.get_int("rerun"),
+                                        arg_parser.get_int("graph"),
+                                        arg_parser.get_bool("pack_gqa"),
+                                        arg_parser.get_str("prec") == "tf32");
 }
 
 int main(int argc, char* argv[])
@@ -227,7 +237,7 @@ int main(int argc, char* argv[])
             return -1;
 
         const std::string data_type = arg_parser.get_str("prec");
-        if(data_type == "fp32")
+        if(data_type == "fp32" || data_type == "tf32")
         {
             return run<FmhaFwdFp32>(arg_parser) == fwd_result::success ? 0 : -2;
         }

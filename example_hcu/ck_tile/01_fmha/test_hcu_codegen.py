@@ -6,7 +6,10 @@
 Run with python -B test_hcu_codegen.py. This tests generated source contracts;
 it does not claim numerical support for the extended attention pipelines.
 """
+import shutil
+import subprocess
 import unittest
+from dataclasses import replace
 
 from codegen.arch import get_factories_for_targets, get_hcu_arch_tag
 from codegen.ops import (
@@ -108,6 +111,158 @@ class HcuCodegenTest(unittest.TestCase):
                 self.assertNotIn('BlockDropoutBwdLoadRandval', pool.api)
                 self.assertNotIn('BlockDropoutBwdReplayHcu', pool.api)
 
+    def test_gfx936_fp32_forward_head_dimensions_and_aligned_keys(self):
+        dims = {(32, 32), (48, 48), (64, 64), (96, 128),
+                (128, 128), (192, 192), (256, 256)}
+        _, kernels = fmha_fwd.get_fwd_blobs(
+            ["gfx936"], "*fp32_batch*nbias_nmask_lse_ndropout*", 802,
+            [q for q, _ in dims], "simplified"
+        )
+        self.assertEqual({(k.F_hdim, k.F_hdim_v) for k in kernels}, dims)
+        for k in kernels:
+            self.assertGreaterEqual(k.F_tile.F_bk0max, k.F_hdim)
+            self.assertEqual(k.F_tile.F_bk0max % k.F_tile.F_bk0, 0)
+            self.assertIn(k.F_tile.F_bk0max, (32, 64, 96, 128, 256))
+        # Sk=64 used to miss dispatch because only the unaligned predicate
+        # was emitted for the padded kernel in receipt 802.
+        for q, v in dims:
+            self.assertTrue(any(k.api_trait().skcheck == "true" for k in kernels
+                                if (k.F_hdim, k.F_hdim_v) == (q, v)))
+
+    def test_gfx936_fp32_forward_lse_is_optional(self):
+        _, kernels = fmha_fwd.get_fwd_blobs(
+            ["gfx936"], "*fp32*", 802, [64, 128], "simplified"
+        )
+        self.assertEqual({kernel.F_pipeline.F_lse for kernel in kernels}, {"t", "f"})
+        self.assertEqual({k.F_pipeline.F_dropout for k in kernels}, {"t", "f"})
+        self.assertEqual({k.F_pipeline.F_sink for k in kernels}, {"t", "f"})
+
+    def test_gfx936_fp32_short_k_tiles_have_non_overlapping_dispatch_bounds(self):
+        pool, _, kernels, _ = fmha_bwd.get_bwd_blobs(
+            ["gfx936"], "*fp32*@*fp32*@*fp32*b16x*", 802, "simplified", [64, 128]
+        )
+        limits = {(kernel.F_tile.F_bn0, kernel.F_tile.max_seq_k) for kernel in kernels}
+        self.assertEqual(limits, {(32, 64), (64, 0)})
+        self.assertIn("t.seqlen_k <= 64", pool.api)
+
+    def test_fp32_training_contract_and_unique_sources(self):
+        for target in ("gfx936", "gfx938"):
+            with self.subTest(target=target):
+                self.check_fp32_training_contract(target)
+
+    def check_fp32_training_contract(self, target):
+        # Cover the joint training features, not only each flag in isolation.
+        # A duplicated conversion source caused Ninja to reject the full build.
+        for mask_impl, mask in (("simplified", "s_mask"), ("generic", "generic")):
+            pool, dots, bwd, converts = fmha_bwd.get_bwd_blobs(
+                [target], "", 800, mask_impl, [-1])
+            _, fwd = fmha_fwd.get_fwd_blobs([target], "", 800, [-1], mask_impl)
+            for family in (fwd, dots, bwd, converts):
+                self.assertEqual(len(family), len({k.filename for k in family}))
+                self.assertEqual({k.F_dtype for k in family}, {"fp32"})
+            api = pool.api
+            self.assertLess(api.index("t.hdim_q <= 32"), api.index("t.hdim_q <= 64"))
+            self.assertLess(api.index("t.hdim_q <= 64"), api.index("t.hdim_q <= 128"))
+            self.assertEqual({k.F_hdim for k in bwd if k.F_mode == "group"
+                              and k.F_bias == "bias" and k.F_dbias == "t"
+                              and k.F_deterministic == "t" and k.F_dpad == 1
+                              and k.F_mask == mask and k.F_dropout == "dropout_rp"},
+                             {32, 64, 128})
+            self.assertEqual({k.F_hdim for k in fwd if k.F_mode == "group"
+                              and k.F_pipeline.F_bias == "bias" and k.F_pipeline.F_lse == "t"
+                              and k.F_pipeline.F_dropout == "t" and k.F_pipeline.F_sink == "t"
+                              and k.F_pipeline.F_mask == mask}, {32, 48, 64, 96, 128, 192, 256})
+
+    def test_hcu_tf32_training_receipts(self):
+        for target in ('gfx936', 'gfx938'):
+            for mask in ('simplified', 'generic'):
+                with self.subTest(target=target, mask=mask):
+                    self.check_training_receipts(target, mask)
+
+    def check_training_receipts(self, target, mask):
+        def generate(receipt, modes):
+            fpool, fwd = fmha_fwd.get_fwd_blobs([target], '', receipt, [-1], mask)
+            bpool, dot, bwd, convert = fmha_bwd.get_bwd_blobs([target], '', receipt, mask, [-1])
+            kernels = fwd + dot + bwd + convert
+            sources = {k.filename: k for k in kernels}
+            self.assertEqual(len(sources), len(kernels), 'duplicate generated source')
+            for family in (fwd, dot, bwd, convert):
+                self.assertEqual({k.F_dtype for k in family}, modes)
+            # Check both the standalone backward dispatch and its workspace launcher.
+            fapi, bapi = fpool.render('fmha_fwd_v2'), bpool.api
+            for mode in ('fp32', 'tf32'):
+                selector = f't.data_type.compare("{mode}") == 0'
+                self.assertEqual(fapi.count(selector), int(mode in modes))
+                self.assertEqual(bapi.count(selector), 2 * int(mode in modes))
+                self.assertEqual('FmhaFwd' + mode.title() in fapi, mode in modes)
+                self.assertEqual('FmhaBwd' + mode.title() in bapi, mode in modes)
+            return sources
+
+        fp32 = generate(800, {'fp32'})
+        tf32 = generate(810, {'tf32'})
+        combined = generate(812, {'fp32', 'tf32'})
+        # Compare full tile and pipeline descriptors, including joint feature
+        # combinations, rather than only checking per-feature coverage.
+        self.assertEqual(len(tf32), len(fp32))
+        for name, kernel in fp32.items():
+            self.assertEqual(tf32[name.replace('_fp32_', '_tf32_')],
+                             replace(kernel, F_dtype='tf32'))
+        self.assertEqual(combined, {**fp32, **tf32})
+
+    def test_tf32_receipts_exclude_unverified_targets(self):
+        targets = ['gfx946', 'gfx942', 'gfx950']
+        for receipt in (810, 812):
+            with self.subTest(receipt=receipt):
+                _, fwd = fmha_fwd.get_fwd_blobs(targets, '', receipt, [-1], 'simplified')
+                _, dot, bwd, convert = fmha_bwd.get_bwd_blobs(
+                    targets, '', receipt, 'simplified', [-1])
+                self.assertFalse(fwd or dot or bwd or convert)
+
+    @unittest.skipUnless(shutil.which('cpp'), 'requires a C preprocessor')
+    def test_tf32_dispatch_in_multi_target_build(self):
+        targets = ['gfx936', 'gfx938', 'gfx946']
+        fwd, _ = fmha_fwd.get_fwd_blobs(targets, '', 812, [64], 'simplified')
+        bwd, *_ = fmha_bwd.get_bwd_blobs(targets, '', 812, 'simplified', [64])
+        # Preprocess just the dispatch, without requiring HIP headers or a GPU.
+        source = fwd.render('fmha_fwd_v2') + bwd.api
+        source = '\n'.join(line for line in source.splitlines() if not line.startswith('#include'))
+
+        def preprocess(*flags):
+            return subprocess.run(['cpp', '-P', '-x', 'c++', *flags, '-'], input=source,
+                                  text=True, check=True, stdout=subprocess.PIPE).stdout
+
+        host = preprocess()
+        for target in targets:
+            with self.subTest(target=target):
+                device = preprocess('-D__HIP_DEVICE_COMPILE__', f'-D__{target}__')
+                for op in ('Fwd', 'Bwd'):
+                    self.assertIn(f'Fmha{op}Tf32', host)
+                    self.assertEqual(f'Fmha{op}Tf32' in device, target != 'gfx946')
+
+    def test_online_forward_is_limited_to_hcu_fp32_training(self):
+        for target in ("gfx936", "gfx938"):
+            pool, _ = fmha_fwd.get_fwd_blobs([target], "", 800, [-1], "simplified")
+            api = pool.render("fmha_fwd_v2")
+            # One dispatch per supported head dimension and mask variant.
+            self.assertEqual(api.count("return fmha_fp32::forward<"), 4)
+            self.assertIn("return fmha_fwd_<", api)
+            low, _ = fmha_fwd.get_fwd_blobs([target], "", 3, [64, 128], "simplified")
+            self.assertNotIn("fmha_fp32::forward", low.render("fmha_fwd_v2"))
+
+    def test_gfx936_fp32_bwd_includes_official_d32_tile(self):
+        _, _, kernels, _ = fmha_bwd.get_bwd_blobs(
+            ["gfx936"], "*fp32*@*fp32*@*fp32*b32*", 802, "simplified", [32]
+        )
+        self.assertTrue(kernels)
+        self.assertEqual({kernel.F_hdim for kernel in kernels}, {32})
+        self.assertEqual(
+            {(kernel.F_tile.F_bm0, kernel.F_tile.F_bn0, kernel.F_tile.F_bk0,
+              kernel.F_tile.F_bk1, kernel.F_tile.F_bk2, kernel.F_tile.F_bk3,
+              kernel.F_tile.F_bk4, kernel.F_tile.F_bhdq, kernel.F_tile.F_bhdv)
+             for kernel in kernels},
+            {(32, 128, 32, 32, 32, 32, 64, 32, 32)},
+        )
+
     def test_fp32_kv_gradients_are_an_explicit_hcu_torch_variant(self):
         for target in ('gfx936', 'gfx938', 'gfx946', 'gfx942', 'gfx1100'):
             for receipt in (3, 4, 600):
@@ -132,6 +287,50 @@ class HcuCodegenTest(unittest.TestCase):
         _, _, kernels, _ = fmha_bwd.get_bwd_blobs(
             ['gfx946'], '', 4, 'simplified', [64, 128])
         self.assertEqual({k.F_dropout for k in kernels}, {'no'})
+
+    def test_hcu_fp32_receipt_802_dispatch_and_scope(self):
+        for target in ("gfx936", "gfx938", "gfx946"):
+            with self.subTest(target=target):
+                _, fwd = fmha_fwd.get_fwd_blobs(
+                    [target], "*fp32*", 802, [64, 128], "simplified")
+                _, _, bwd, _ = fmha_bwd.get_bwd_blobs(
+                    [target], "*fp32*@*fp32*@*fp32*", 802, "simplified", [64, 128])
+                if target != "gfx946":
+                    self.assertEqual({k.F_dtype for k in fwd}, {"fp32"})
+                    self.assertEqual({k.F_hdim for k in fwd}, {64, 128})
+                    self.assertEqual(
+                        {(k.F_pipeline.F_mask, k.F_pipeline.F_lse) for k in fwd if k.F_pipeline.F_bias == "no"},
+                        {("s_no", "t"), ("s_no", "f"), ("s_mask", "t"), ("s_mask", "f")},
+                    )
+                    self.assertIn("alibi", {k.F_pipeline.F_bias for k in fwd})
+                    self.assertEqual({k.F_pipeline.F_dropout for k in fwd}, {"t", "f"})
+                    self.assertTrue(all(k.F_pipeline.F_mask in ("s_no", "s_mask") for k in fwd))
+                    self.assertEqual({k.F_dtype for k in bwd}, {"fp32"})
+                    self.assertEqual({k.F_hdim for k in bwd}, {64, 128})
+                    self.assertEqual({k.F_mask for k in bwd}, {"s_no", "s_mask"})
+                    self.assertEqual({k.F_bias for k in bwd}, {"no", "alibi", "bias"})
+                    self.assertEqual({k.F_dropout for k in bwd},
+                                     {"no", "dropout_rp", "dropout_rp_storerandval"})
+                else:
+                    self.assertFalse(fwd)
+                    self.assertFalse(bwd)
+
+        for target in ("gfx936", "gfx938"):
+            # Receipt 3 remains low-precision only; receipt 802 retains its low-precision path.
+            _, default_fp32 = fmha_fwd.get_fwd_blobs(
+                [target], "*fp32*", 3, [64], "simplified")
+            _, _, default_bwd_fp32, _ = fmha_bwd.get_bwd_blobs(
+                [target], "*fp32*@*fp32*@*fp32*", 3, "simplified", [64])
+            self.assertFalse(default_fp32)
+            self.assertFalse(default_bwd_fp32)
+            _, fwd_fp16 = fmha_fwd.get_fwd_blobs(
+                [target], "*fp16*", 802, [64], "simplified")
+            _, _, bwd_fp16, _ = fmha_bwd.get_bwd_blobs(
+                [target], "*fp16*@*fp16*@*fp16*", 802, "simplified", [64])
+            self.assertTrue(fwd_fp16)
+            self.assertTrue(bwd_fp16)
+            self.assertEqual({k.F_dtype for k in fwd_fp16}, {"fp16"})
+            self.assertEqual({k.F_dtype for k in bwd_fp16}, {"fp16"})
 
     def test_hcu_fwd_skpad_and_dropout_pipelines(self):
         # FWD 支持任意 seqlen_k（skpad 档）与非零 dropout（逻辑 philox）。

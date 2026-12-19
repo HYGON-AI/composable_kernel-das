@@ -1,8 +1,24 @@
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# Modified by Hygon Information Technology Co., Ltd.
 
 from dataclasses import dataclass, field
 from typing import Any, List, Callable
+
+
+# These targets share the validated 16x16x8 FP32 MMAC layout.
+HCU_FP32_TARGETS = ("gfx936", "gfx938")
+HCU_FLOAT_MODES = ("fp32", "tf32")
+
+
+def training_choices(factories, receipt, dtypes):
+    """TF32 shares receipt 800 storage/tiles but has a distinct math mode."""
+    if receipt in (810, 812):
+        modes = ("tf32",) if receipt == 810 else HCU_FLOAT_MODES
+        return 800, [(f, "fp32", m) for f in factories if f.arch.name in HCU_FP32_TARGETS
+                     for m in modes]
+    return receipt, [(f, t, t) for f in factories for t in dtypes(f)]
 
 
 def get_hcu_arch_tag(name: str) -> str:
@@ -33,6 +49,13 @@ class ArchTrait:
             object.__setattr__(self, "tag", f"ck_tile::{self.name}_t")
         if self.filename_suffix is None:
             object.__setattr__(self, "filename_suffix", f"_{self.name}")
+
+    def guard_tf32_dispatch(self, dtype: str, body: str) -> str:
+        # A runtime device-name check cannot prevent a different device pass
+        # from instantiating inline TF32 kernels in a multi-target build.
+        if dtype != "tf32":
+            return body
+        return f"#if !defined(__HIP_DEVICE_COMPILE__) || ({self.preprocessor_check})\n{body}#endif\n"
 
 
 def get_factories_for_targets(

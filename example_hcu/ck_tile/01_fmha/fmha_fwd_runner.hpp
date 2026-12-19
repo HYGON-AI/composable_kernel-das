@@ -12,14 +12,18 @@
 #include "utils.hpp"
 #include "ck_tile/utility/json_dump.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <cmath>
+#include <iomanip>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <ostream>
+#include <sstream>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -107,6 +111,29 @@ auto get_elimit<FmhaFwdMxFp4>(std::string /*init_method*/)
     double rtol = 1e-1;
     double atol = 2.6e-1;
     return ck_tile::make_tuple(rtol, atol);
+}
+
+inline double fmha_fwd_fp32_max_abs_error(const ck_tile::HostTensor<float>& result,
+                                          const ck_tile::HostTensor<float>& reference,
+                                          bool allow_infinity_ref = false)
+{
+    if(result.size() != reference.size())
+        return std::numeric_limits<double>::infinity();
+
+    double max_error = 0;
+    for(std::size_t i = 0; i < result.size(); ++i)
+    {
+        const double actual   = result.data()[i];
+        const double expected = reference.data()[i];
+        // Fully masked rows have matching -inf LSE values.
+        if(allow_infinity_ref && std::isinf(actual) && std::isinf(expected) &&
+           std::signbit(actual) == std::signbit(expected))
+            continue;
+        if(!std::isfinite(actual) || !std::isfinite(expected))
+            return std::numeric_limits<double>::infinity();
+        max_error = std::max(max_error, std::abs(actual - expected));
+    }
+    return max_error;
 }
 
 int num_splits_heuristic(int batch_nhead_mblocks, int num_SMs, int max_splits)
@@ -257,9 +284,28 @@ fwd_result fmha_fwd_run(mode_enum mode,
                         int do_validation,
                         int init_sink_value,
                         const ck_tile::stream_config& stream_config,
-                        std::optional<std::string> json = std::nullopt)
+                        std::optional<std::string> json = std::nullopt,
+                        int rerun                       = 0,
+                        int graph_calls                 = 0,
+                        bool pack_gqa                   = true,
+                        bool use_tf32                   = false)
 {
     using TypeConfig = FmhaFwdTypeConfig<DataTypeConfig>;
+    // TF32 selects the device GEMMs only. Storage and the reference stay FP32.
+    constexpr bool is_fp32 = std::is_same_v<DataTypeConfig, FmhaFwdFp32>;
+    if(use_tf32 && !is_fp32)
+        return fwd_result::invalid_args;
+    if(use_tf32 && do_validation == 2)
+    {
+        std::cerr << "TF32 has no naive device reference; using FP32 CPU validation\n";
+        do_validation = 1;
+    }
+
+    if(rerun < 0 || graph_calls < 0 || (rerun > 0 && do_validation != 1))
+    {
+        std::cerr << "-rerun and -graph must be nonnegative; -rerun requires -v=1" << std::endl;
+        return fwd_result::invalid_args;
+    }
 
     constexpr bool is_mx = ck_tile::is_any_of<DataTypeConfig, FmhaFwdMxFp8, FmhaFwdMxFp4>::value;
 
@@ -289,9 +335,9 @@ fwd_result fmha_fwd_run(mode_enum mode,
     constexpr ck_tile::index_t block_scale_size_q_  = 128;
     constexpr ck_tile::index_t block_scale_size_kv_ = 128;
 
-    const std::string data_type = []() {
+    const std::string data_type = [&]() {
         if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdFp32>)
-            return "fp32";
+            return use_tf32 ? "tf32" : "fp32";
         else if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdFp16>)
             return "fp16";
         else if constexpr(std::is_same_v<DataTypeConfig, FmhaFwdBf16>)
@@ -314,7 +360,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
 
     if(nhead_k < 0)
         nhead_k = nhead;
-    if(nhead % nhead_k != 0)
+    if(nhead <= 0 || nhead_k <= 0 || nhead % nhead_k != 0)
     {
         std::cerr << "nhead:" << nhead << " must be multiple of nhead_k:" << nhead_k << std::endl;
         return fwd_result::invalid_args;
@@ -345,6 +391,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
 
     if(hdim_v < 0)
         hdim_v = hdim_q;
+
+    if(batch <= 0 || hdim_q <= 0 || hdim_v <= 0)
+    {
+        std::cerr << "Batch size and head dimensions must be positive\n";
+        return fwd_result::invalid_args;
+    }
 
 #if !CK_TILE_FMHA_FWD_APPENDKV_API
     if(seqlen_knew != 0)
@@ -542,9 +594,9 @@ fwd_result fmha_fwd_run(mode_enum mode,
         return fwd_result::invalid_args;
     }
 
-    if(p_drop < 0.0f || p_drop > 1.0f)
+    if(!(p_drop >= 0.0f && p_drop < 1.0f))
     {
-        std::cerr << "The value of p_drop should be 0~1" << std::endl;
+        std::cerr << "p_drop must be in [0, 1)" << std::endl;
         return fwd_result::invalid_args;
     }
 
@@ -588,6 +640,17 @@ fwd_result fmha_fwd_run(mode_enum mode,
 
         calculate_cumulative(q_eff_lens_per_batch, cuq_cum);
         calculate_cumulative(kv_eff_lens_per_batch, cukv_cum);
+        for(int i = 0; i < batch; ++i)
+        {
+            if((!cuq_cum.empty() && (q_eff_lens_per_batch[i] < 0 ||
+                                     q_eff_lens_per_batch[i] > seqlen_qs[i])) ||
+               (!cukv_cum.empty() && (kv_eff_lens_per_batch[i] < 0 ||
+                                      kv_eff_lens_per_batch[i] > seqlen_ks[i])))
+            {
+                std::cerr << "Effective sequence lengths must fit in the physical batch" << std::endl;
+                return fwd_result::invalid_args;
+            }
+        }
     }
 
     // accumulation numbers for performance evaluation
@@ -737,9 +800,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
             ? (is_v_rowmajor ? get_lengths(i_perm, batch, nhead_k, seqlen_knew, hdim_v)
                              : get_lengths(i_perm, batch, nhead_k, hdim_v, seqlen_knew))
             : std::array<ck_tile::index_t, 4>{1, 1, 1, 1} /* dummy shape for simplifying code */);
+    // Packed groups have a single physical batch. Each group's Q rows select its own bias.
+    const auto bias_heads = bias.rank_info > 0 ? nhead : 1;
+    const auto bias_batch = bias.rank_info == 2 ? shape_batch : 1;
     ck_tile::HostTensor<BiasDataType> bias_host(
         bias.type == bias_enum::elementwise_bias
-            ? get_lengths(i_perm, 1, 1, shape_seqlen_q, max_seqlen_k)
+            ? get_lengths(i_perm, bias_batch, bias_heads, shape_seqlen_q, max_seqlen_k)
             : std::array<ck_tile::index_t, 4>{1, 1, 1, 1} /* dummy shape for simplifying code */);
 
     ck_tile::HostTensor<SaccDataType> alibi_slope_host(
@@ -966,10 +1032,8 @@ fwd_result fmha_fwd_run(mode_enum mode,
     iota_shuffle(cache_batch_idx_host.begin(), cache_batch_idx_host.end(), 0, random_engine);
     if(init_sink_value != 0)
     {
-        // sink is initialized to a fixed integer value for easy debugging and use 30 to 60 range
-        // for close to rowmax values.
-        ck_tile::FillUniformDistributionIntegerValue<SMPLComputeDataType>{30.f, 60.f, next_seed()}(
-            sink_host);
+        // Keep both the sink and the real keys visible in the reference output.
+        ck_tile::FillUniformDistribution<SMPLComputeDataType>{-1.f, 1.f, next_seed()}(sink_host);
     }
     ck_tile::DeviceMem q_buf(q_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem k_buf(k_host.get_element_space_size_in_bytes());
@@ -1190,10 +1254,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
         }
     };
 
+    // Contiguous BHSD: [Hkv, Hq/Hkv, Sq] and [Hkv, (Hq/Hkv)*Sq] share storage.
+    // Masked, biased and sink rows depend on the original head or sequence index.
+    const bool pack_queries = is_fp32 && pack_gqa &&
+                              nhead > nhead_k && i_perm && o_perm && mode == mode_enum::batch &&
+                              !has_batch_padding && !use_kvcache && num_splits <= 1 &&
+                              mask.type == mask_enum::no_mask && bias.type == bias_enum::no_bias &&
+                              init_sink_value == 0 && qscale.type == quant_scale_enum::no_scale;
+    const int query_group_size = pack_queries ? nhead / nhead_k : 1;
+    if(pack_queries)
+        std::cout << ", pack_gqa:" << nhead_k << "x" << shape_seqlen_q * query_group_size;
+
     const auto init_args = [&, k_paddings_ = seqlen_kpads](auto& args) {
-        /// NOTE: we broadcast bias from [1, 1, seqlen_q, seqlen_k] to [batch, nhead, seqlen_q,
-        ///       seqlen_k] in this example, hence both the 'batch_stride_bias' &
-        ///       'nhead_stride_bias' are 0.
         // setup stride_* arguments
         const ck_tile::index_t stride_q    = (i_perm ? hdim_q : nhead * hdim_q);
         const ck_tile::index_t stride_k    = (i_perm ? hdim_q : nhead_k * hdim_q);
@@ -1211,7 +1283,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
             else
                 return i_perm ? seqlen_knew : nhead_k * seqlen_knew;
         }();
-        const ck_tile::index_t stride_bias    = (i_perm ? max_seqlen_k : 1 * max_seqlen_k);
+        const ck_tile::index_t stride_bias    = (i_perm ? max_seqlen_k : bias_heads * max_seqlen_k);
         const ck_tile::index_t stride_randval = (max_seqlen_k);
         const ck_tile::index_t stride_o_acc   = (hdim_v);
         const ck_tile::index_t stride_o       = (o_perm ? hdim_v : nhead * hdim_v);
@@ -1236,7 +1308,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 return i_perm ? hdim_v * seqlen_knew : seqlen_knew;
         }();
         const ck_tile::index_t nhead_stride_bias =
-            (i_perm ? 0 * shape_seqlen_q * max_seqlen_k : 0 * max_seqlen_k);
+            bias_heads == 1 ? 0 : (i_perm ? shape_seqlen_q * max_seqlen_k : max_seqlen_k);
         const ck_tile::index_t nhead_stride_randval   = (shape_seqlen_q * max_seqlen_k);
         const ck_tile::index_t nhead_stride_lse       = shape_seqlen_q;
         const ck_tile::index_t nhead_stride_lse_acc   = (num_splits * shape_seqlen_q);
@@ -1255,7 +1327,8 @@ fwd_result fmha_fwd_run(mode_enum mode,
             (0 < page_block_size ? (nhead_k * hdim_v * page_block_size)
                                  : (nhead_k * hdim_v * shape_seqlen_k));
         const ck_tile::index_t batch_stride_vnew    = (nhead_k * hdim_v * seqlen_knew);
-        const ck_tile::index_t batch_stride_bias    = (0 * nhead * shape_seqlen_q * max_seqlen_k);
+        const ck_tile::index_t batch_stride_bias =
+            bias_batch == 1 ? 0 : bias_heads * shape_seqlen_q * max_seqlen_k;
         const ck_tile::index_t batch_stride_randval = (nhead * shape_seqlen_q * max_seqlen_k);
         const ck_tile::index_t batch_stride_lse     = (nhead * shape_seqlen_q);
         const ck_tile::index_t batch_stride_lse_acc = (nhead * num_splits * shape_seqlen_q);
@@ -1423,6 +1496,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 args.stride_randval       = stride_randval;
                 args.nhead_stride_randval = nhead_stride_randval;
                 args.batch_stride_randval = batch_stride_randval;
+
+                if(pack_queries)
+                {
+                    args.nhead_q          = nhead_k;
+                    args.num_head_q_total = nhead_k;
+                    args.seqlen_q *= query_group_size;
+                    args.max_seqlen_q = args.seqlen_q;
+                    args.nhead_stride_q *= query_group_size;
+                    args.nhead_stride_o *= query_group_size;
+                    args.nhead_stride_lse *= query_group_size;
+                    args.nhead_stride_randval *= query_group_size;
+                }
 
                 args.p_drop    = p_drop;
                 args.s_randval = s_randval;
@@ -1681,6 +1766,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
         return fmha_fwd(fmha_traits, fmha_args, sc);
     };
 
+    // Start the original run and every replay with the same NaN pattern so padding
+    // left untouched by the kernel also compares bitwise equal.
+    const bool check_replay = do_validation == 1 && (rerun > 0 || graph_calls > 0);
+    const auto reset_outputs = [&](hipStream_t stream) {
+        for(const auto* buf : {&o_buf, &lse_buf, &o_acc_buf, &lse_acc_buf})
+            if(buf->GetBufferSize() != 0)
+                HIP_CHECK_ERROR(hipMemsetAsync(
+                    buf->GetDeviceBuffer(), 0xff, buf->GetBufferSize(), stream));
+    };
+    if(check_replay)
+        reset_outputs(stream_config.stream_id_);
+
     float fwd_ave_time = -1.0f;
 #if CK_TILE_FMHA_ENABLE_HEAD_GROUPING
     const bool allow_head_grouping = !i_perm && !use_kvcache && (num_splits <= 1) &&
@@ -1782,11 +1879,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
     }
 
     bool pass = true;
-    if(do_validation == 0)
-    {
-        std::cout << std::flush << std::endl;
-    }
-    else if(do_validation == 2)
+    if(do_validation == 2)
     {
         // NOTE: use gpu to do validation
         ck_tile::naive_attention_fwd_traits naive_t;
@@ -1834,9 +1927,8 @@ fwd_result fmha_fwd_run(mode_enum mode,
         auto [rtol_, atol_] = get_elimit<DataTypeConfig>(init_method);
         pass                = ck_tile::check_err(
             o_host, o_naive_ref, std::string("OUT Error: Incorrect results!"), rtol_, atol_);
-        std::cout << ", valid:" << (pass ? "y" : "n") << std::flush << std::endl;
     }
-    else
+    else if(do_validation != 0)
     {
 #if CK_TILE_FMHA_FWD_APPENDKV_API
         // When rotary embedding is used, the appendkv kernel modifies the q tensor (multiple times
@@ -1894,6 +1986,11 @@ fwd_result fmha_fwd_run(mode_enum mode,
             uint8_t(std::floor(p_undrop * std::numeric_limits<uint8_t>::max()));
         const float rp_undrop = 1.0 / p_undrop;
 #endif
+
+        const auto [rtol, atol]  = use_tf32 ? ck_tile::make_tuple(2e-3, 2e-3)
+                                           : get_elimit<DataTypeConfig>(init_method);
+        double o_max_abs_error   = 0;
+        double lse_max_abs_error = 0;
 
         for(ck_tile::index_t wb = 0; wb < batch; ++wb)
         {
@@ -2179,15 +2276,14 @@ fwd_result fmha_fwd_run(mode_enum mode,
 
             if(bias.type == bias_enum::elementwise_bias)
             {
-                // elementwise bias
-                ck_tile::HostTensor<BiasDataType> bias_host_ref({1, real_seqlen_q, real_seqlen_k});
-                // clang-format off
-                if(i_perm) bias_host_ref.ForEach([&](auto& self, auto i) { self(i) = bias_host(0, 0, i[1] + query_offset, i[2]); });
-                else       bias_host_ref.ForEach([&](auto& self, auto i) { self(i) = bias_host(0, i[1] + query_offset, 0, i[2]); });
-                // clang-format on
+                ck_tile::HostTensor<BiasDataType> bias_host_ref(
+                    {bias_heads, real_seqlen_q, real_seqlen_k});
+                const auto bias_idx = bias_batch == 1 ? 0 : b_idx;
+                bias_host_ref.ForEach([&](auto& self, auto i) {
+                    self(i) = i_perm ? bias_host(bias_idx, i[0], i[1] + query_offset, i[2])
+                                     : bias_host(bias_idx, i[1] + query_offset, i[0], i[2]);
+                });
 
-                // broadcast from [1, real_seqlen_q, real_seqlen_k] to [nhead, real_seqlen_q,
-                // real_seqlen_k]
                 ck_tile::reference_batched_elementwise<SMPLComputeDataType,
                                                        BiasDataType,
                                                        SMPLComputeDataType,
@@ -2242,7 +2338,21 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     s_host_ref, alibi_bias_host_ref, s_host_ref);
             }
 
-            if(mask.type == mask_enum::no_mask)
+            if(mask.sink > 0)
+            {
+                const auto window = ck_tile::make_generic_attention_mask_from_lr_window<
+                    FmhaMasks::GenericMask>(mask.left,
+                                            mask.right,
+                                            mask.sink,
+                                            real_seqlen_q,
+                                            real_seqlen_k,
+                                            mask.type == mask_enum::mask_top_left);
+                s_host_ref.ForEach([&](auto& self, auto i) {
+                    if(window.IsOutOfSinkBound(i[1], i[2]))
+                        self(i) = -ck_tile::numeric<SaccDataType>::infinity();
+                });
+            }
+            else if(mask.type == mask_enum::no_mask)
             {
                 ck_tile::reference_batched_masking<SaccDataType>(
                     s_host_ref, FmhaMasks::NoMask{real_seqlen_q, real_seqlen_k});
@@ -2252,7 +2362,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 ck_tile::reference_batched_masking<SaccDataType>(
                     s_host_ref,
                     ck_tile::make_generic_attention_mask_from_lr_window<FmhaMasks::GenericMask>(
-                        mask.left, mask.right, real_seqlen_q, real_seqlen_k));
+                        mask.left, mask.right, real_seqlen_q, real_seqlen_k, false));
             }
             else
             {
@@ -2336,13 +2446,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     self(idx) = lse_host(b_idx, idx[0], idx[1] + query_offset);
                 });
 
-                // Use smaller rtol/atol as LSE is computed and stored in fp32, so there is no
-                // precision loss due to conversion
+                // Each FP32 storage mode uses its own tolerance for both LSE and O.
+                if constexpr(is_fp32)
+                {
+                    lse_max_abs_error = std::max(
+                        lse_max_abs_error,
+                        fmha_fwd_fp32_max_abs_error(lse_host_result, lse_host_ref, true));
+                }
                 bool cur_pass = ck_tile::check_err(lse_host_result,
                                                    lse_host_ref,
                                                    "LSE Error: Incorrect results!",
-                                                   1e-4,
-                                                   1e-4,
+                                                   is_fp32 ? rtol : 1e-4,
+                                                   is_fp32 ? atol : 1e-4,
                                                    /* allow_infinity_ref = */ true);
 
                 pass &= cur_pass;
@@ -2360,8 +2475,18 @@ fwd_result fmha_fwd_run(mode_enum mode,
 #if defined(CK_TILE_FMHA_ENABLE_DROPOUT_REF)
                 ck_tile::HostTensor<RandValOutputDataType> randval_host_ref(
                     {nhead, real_seqlen_q, real_seqlen_k});
-                ck_tile::reference_batched_dropout_randval(
-                    randval_host_ref, wb, drop_seed, drop_offset);
+                if(pack_queries)
+                {
+                    // Philox uses the head and row of the packed launch. The resulting
+                    // contiguous bytes still have the original BHQK order.
+                    ck_tile::HostTensor<RandValOutputDataType> packed(
+                        {nhead_k, query_group_size * real_seqlen_q, real_seqlen_k});
+                    ck_tile::reference_batched_dropout_randval<true>(packed, wb, drop_seed, drop_offset);
+                    std::copy_n(packed.data(), packed.size(), randval_host_ref.data());
+                }
+                else
+                    ck_tile::reference_batched_dropout_randval<is_fp32>(
+                        randval_host_ref, wb, drop_seed, drop_offset);
                 ck_tile::reference_batched_dropout(
                     p_host_ref, randval_host_ref, p_undrop_in_uint8_t, rp_undrop);
 
@@ -2463,8 +2588,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
             if(o_perm) o_host_result.ForEach([&](auto& self, auto idx) { self(idx) = o_host(b_idx, idx[0], idx[1] + query_offset, idx[2]); });
             else       o_host_result.ForEach([&](auto& self, auto idx) { self(idx) = o_host(b_idx, idx[1] + query_offset, idx[0], idx[2]); });
             // clang-format on
-            auto [rtol, atol] = get_elimit<DataTypeConfig>(init_method);
-            bool cur_pass     = ck_tile::check_err(o_host_result,
+            if constexpr(is_fp32)
+            {
+                o_max_abs_error = std::max(o_max_abs_error,
+                                           fmha_fwd_fp32_max_abs_error(o_host_result, o_host_ref));
+            }
+            bool cur_pass = ck_tile::check_err(o_host_result,
                                                o_host_ref,
                                                std::string("OUT Error: Incorrect results!"),
                                                rtol,
@@ -2485,14 +2614,95 @@ fwd_result fmha_fwd_run(mode_enum mode,
                           << "\tkey_offset used: " << key_offset << std::endl;
             }
 
-            if(!pass)
+            // FP32 error maxima cover all batches, including those after a mismatch.
+            if(!pass && !is_fp32)
             {
                 break;
             }
         }
 
-        std::cout << ", valid:" << (pass ? "y" : "n") << std::flush << std::endl;
+        if constexpr(is_fp32)
+        {
+            std::ostringstream stats;
+            stats << std::scientific << ", rtol=" << rtol << ", atol=" << atol
+                  << ", o_max_abs_error=" << o_max_abs_error;
+            if(lse)
+                stats << ", lse_max_abs_error=" << lse_max_abs_error;
+            std::cout << stats.str();
+        }
     }
+
+    // Keep the validated eager result on the host, including during timed graph replay.
+    std::vector<unsigned char> scratch(
+        check_replay ? std::max(o_buf.GetBufferSize(), lse_buf.GetBufferSize()) : 0);
+    const auto same_outputs = [&](hipStream_t stream) {
+        HIP_CHECK_ERROR(hipStreamSynchronize(stream));
+        const auto same = [&](const ck_tile::DeviceMem& buf, const void* expected) {
+            if(buf.GetBufferSize() == 0)
+                return true;
+            buf.FromDevice(scratch.data());
+            return std::memcmp(scratch.data(), expected, buf.GetBufferSize()) == 0;
+        };
+        return same(o_buf, o_host.data()) && (!lse || same(lse_buf, lse_host.data()));
+    };
+    for(int i = 0; pass && i < rerun; ++i)
+    {
+        reset_outputs(stream_config.stream_id_);
+        pass = run_fwd(ck_tile::stream_config{stream_config.stream_id_, false, 0}) >= 0.0f &&
+               same_outputs(stream_config.stream_id_);
+        if(!pass)
+            std::cerr << "rerun " << i + 1 << ": O or LSE differs from the validated run"
+                      << std::endl;
+    }
+
+    if(pass && graph_calls > 0)
+    {
+        struct GraphResources
+        {
+            hipStream_t stream  = nullptr;
+            hipGraph_t graph    = nullptr;
+            hipGraphExec_t exec = nullptr;
+            ~GraphResources()
+            {
+                if(exec)
+                    (void)hipGraphExecDestroy(exec);
+                if(graph)
+                    (void)hipGraphDestroy(graph);
+                if(stream)
+                    (void)hipStreamDestroy(stream);
+            }
+        } g;
+
+        HIP_CHECK_ERROR(hipStreamSynchronize(stream_config.stream_id_));
+        HIP_CHECK_ERROR(hipStreamCreate(&g.stream));
+        HIP_CHECK_ERROR(hipStreamBeginCapture(g.stream, hipStreamCaptureModeGlobal));
+        for(int i = 0; pass && i < graph_calls; ++i)
+            pass = run_fwd(ck_tile::stream_config{g.stream, false, 0}) >= 0.0f;
+        HIP_CHECK_ERROR(hipStreamEndCapture(g.stream, &g.graph));
+        if(!pass)
+            return fwd_result::no_instance;
+        HIP_CHECK_ERROR(hipGraphInstantiate(&g.exec, g.graph, nullptr, nullptr, 0));
+        if(stream_config.time_kernel_)
+        {
+            // Match upstream: three warmups, then wall-clock time per captured call.
+            const int replays = std::max(1, stream_config.nrepeat_ / graph_calls);
+            const float ms = ck_tile::launch_kernel(
+                ck_tile::stream_config{g.stream, true, 0, 3, replays, false},
+                [&](const auto& sc) { HIP_CHECK_ERROR(hipGraphLaunch(g.exec, sc.stream_id_)); });
+            std::cout << std::fixed << ", graph:" << std::setprecision(2) << ms * 1e3 / graph_calls
+                      << " us";
+        }
+        if(check_replay)
+        {
+            reset_outputs(g.stream);
+            HIP_CHECK_ERROR(hipGraphLaunch(g.exec, g.stream));
+            pass = same_outputs(g.stream);
+            std::cout << ", graph_replay:" << (pass ? "same" : "differ");
+        }
+    }
+    if(do_validation != 0)
+        std::cout << ", valid:" << (pass ? "y" : "n");
+    std::cout << std::endl;
 
     if(json)
     {

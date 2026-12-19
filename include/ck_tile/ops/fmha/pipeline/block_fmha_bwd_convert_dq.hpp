@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2018-2024, Advanced Micro Devices, Inc. All rights reserved.
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Modified by Hygon Information Technology Co., Ltd.
 
 #pragma once
 
@@ -86,35 +88,22 @@ struct BlockFmhaBwdConvertQGrad
         clear_tile(dq_acc);
 
         constexpr auto dq_acc_spans = decltype(dq_acc)::get_distributed_spans();
-        index_t i_total_loops       = 0;
-        auto dq_acc_buf             = load_tile(dq_acc_dram_window);
-        move_tile_window(dq_acc_dram_window, {1, 0, 0});
-
-        do
+        // An empty KV sequence has no partials; one tile has exactly one.
+        // Never prefetch an extra split outside the allocated workspace.
+        for(index_t split = 0; split < nsplits; ++split)
         {
+            const auto dq_acc_buf = load_tile(dq_acc_dram_window);
             sweep_tile_span(dq_acc_spans[number<0>{}], [&](auto idx0) {
                 sweep_tile_span(dq_acc_spans[number<1>{}], [&](auto idx1) {
                     sweep_tile_span(dq_acc_spans[number<2>{}], [&](auto idx2) {
                         constexpr auto n_i_j_idx = make_tuple(idx0, idx1, idx2);
-                        dq_acc(n_i_j_idx) += dq_acc_buf(n_i_j_idx);
+                        dq_acc(n_i_j_idx) += dq_acc_buf[n_i_j_idx];
                     });
                 });
             });
 
-            dq_acc_buf = load_tile(dq_acc_dram_window);
             move_tile_window(dq_acc_dram_window, {1, 0, 0});
-
-            i_total_loops += 1;
-        } while(i_total_loops < (nsplits - 1));
-
-        sweep_tile_span(dq_acc_spans[number<0>{}], [&](auto idx0) {
-            sweep_tile_span(dq_acc_spans[number<1>{}], [&](auto idx1) {
-                sweep_tile_span(dq_acc_spans[number<2>{}], [&](auto idx2) {
-                    constexpr auto n_i_j_idx = make_tuple(idx0, idx1, idx2);
-                    dq_acc(n_i_j_idx) += dq_acc_buf(n_i_j_idx);
-                });
-            });
-        });
+        }
 
         // declare dq
         constexpr auto dq_converted_dstr =
