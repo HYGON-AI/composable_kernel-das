@@ -140,6 +140,12 @@ def main() -> int:
         choices=[0, 1, 2],
         help="Validation mode: 0=none, 1=GPU ref, 2=CPU ref (default: 0)",
     )
+    parser.add_argument(
+        "--init",
+        default="rand",
+        choices=["rand", "fast", "zero"],
+        help="Input init method: rand (CPU mt19937 random, default), fast (GPU non-zero +/-0.25 or +/-1), zero (all zeros via hipMemsetAsync)",
+    )
     parser.add_argument("--warmup", type=int, default=10, help="Warmup iterations")
     parser.add_argument("--repeat", type=int, default=20, help="Timing repeat iterations")
     parser.add_argument("--case-ids", default=None, help="Optional subset, e.g. 1-10,620")
@@ -184,6 +190,7 @@ def main() -> int:
             f"--output-dtype={spec['output_dtype']}",
             f"--scale={spec['scale']}",
             f"--validate={args.validate}",
+            f"--init={args.init}",
             "--correctness-repeats=1",
             f"--warmup={args.warmup}",
             f"--repeat={args.repeat}",

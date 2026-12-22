@@ -16,7 +16,9 @@
 namespace ck_tile {
 
 // a variation of qr/ks/vs, where we use async copy to load k (potentially v in the future)
-template <typename Problem_, typename Policy_ = BlockFmhaPipelineQRKSVSAsyncDefaultPolicy>
+template <typename Problem_,
+          typename Policy_ = BlockFmhaPipelineQRKSVSAsyncDefaultPolicy,
+          bool ScalarHead = false>
 struct BlockFmhaPipelineQRKSVSAsync
 {
     using Problem               = remove_cvref_t<Problem_>;
@@ -61,18 +63,22 @@ struct BlockFmhaPipelineQRKSVSAsync
     static constexpr auto BiasEnum     = Problem::BiasEnum;
     static constexpr bool kStoreLSE    = Problem::kStoreLSE;
     static constexpr bool kHasDropout  = Problem::kHasDropout;
+    static constexpr bool kHasSink     = Problem::kHasSink;
+    static constexpr bool kScaleBeforeMax = BiasEnum != BlockAttentionBiasEnum::NO_BIAS || kHasSink;
 
     // last dimension vector length used to create tensor view(and decide buffer_load vector length)
     // ... together with tensor distribution. tensor dist should able to overwrite this
-    static constexpr index_t kAlignmentQ = Policy::template GetAlignmentQ<Problem>();
+    static constexpr index_t kAlignmentQ = ScalarHead ? 1 : Policy::template GetAlignmentQ<Problem>();
     static constexpr index_t kAlignmentK = Policy::template GetAlignmentK<Problem>();
     static constexpr index_t kAlignmentV = []() {
-        if constexpr(std::is_same_v<VLayout, ck_tile::tensor_layout::gemm::RowMajor>)
+        if constexpr(ScalarHead)
+            return 1;
+        else if constexpr(std::is_same_v<VLayout, ck_tile::tensor_layout::gemm::RowMajor>)
             return Policy::template GetAlignmentV<Problem>();
         else
             return kPadSeqLenK ? 1 : Policy::template GetAlignmentV<Problem>();
     }();
-    static constexpr index_t kAlignmentO = Policy::template GetAlignmentO<Problem>();
+    static constexpr index_t kAlignmentO = ScalarHead ? 1 : Policy::template GetAlignmentO<Problem>();
     static constexpr index_t kAlignmentBias =
         kPadSeqLenK ? 1 : Policy::template GetAlignmentBias<Problem>();
 
@@ -163,7 +169,8 @@ struct BlockFmhaPipelineQRKSVSAsync
                PositionEncoding position_encoding,
                float scale_s,
                void* smem_ptr,
-               DropoutType& dropout) const
+               DropoutType& dropout,
+               float sink_value = -numeric<float>::infinity()) const
     {
         static_assert(
             std::is_same_v<QDataType, remove_cvref_t<typename QDramBlockWindowTmp::DataType>> &&
@@ -263,12 +270,40 @@ struct BlockFmhaPipelineQRKSVSAsync
         set_tile(m, -numeric<SMPLComputeDataType>::infinity());
         clear_tile(l);
 
+        if constexpr(kHasSink)
+        {
+            // A learned sink is one extra score with a zero value vector. Seed the
+            // online softmax with it without materializing a column of QK or V.
+            if(sink_value > -numeric<float>::infinity())
+            {
+#if CK_TILE_FMHA_FWD_FAST_EXP2
+                set_tile(m, sink_value * log2e_v<SMPLComputeDataType>);
+#else
+                set_tile(m, sink_value);
+#endif
+                set_tile(l, 1.f);
+            }
+        }
+
         __builtin_amdgcn_sched_barrier(0);
         const auto q_origin = q_dram_window.get_window_origin();
-        const auto [seqlen_k_start, seqlen_k_end] =
-            mask.GetTileRangeAlongX(q_origin.at(number<0>{}), number<kM0>{}, number<kN0>{});
-
-        const auto num_total_loop = integer_divide_ceil(seqlen_k_end - seqlen_k_start, kN0);
+        // A retained KV prefix and a local attention window may be disjoint.
+        // Visit their union exactly once and skip the intervening masked tiles.
+        const auto [sink_end, window_start, seqlen_k_end] = [&]() {
+            if constexpr(kHasSink && FmhaMask::IsMasking)
+                return mask.GetSinkTileRangeAlongX(
+                    q_origin.at(number<0>{}), number<kM0>{}, number<kN0>{});
+            else
+            {
+                const auto [start, end] = mask.GetTileRangeAlongX(
+                    q_origin.at(number<0>{}), number<kM0>{}, number<kN0>{});
+                return make_tuple(0, start, end);
+            }
+        }();
+        const auto seqlen_k_start = sink_end > 0 ? 0 : window_start;
+        const auto prefix_loops   = min(sink_end, max(0, seqlen_k_end)) / kN0;
+        const auto num_total_loop = prefix_loops + integer_divide_ceil(
+            max(0, seqlen_k_end - window_start), kN0);
 
         // check early exit if no work to do
         if constexpr(FmhaMask::IsMasking || kPadSeqLenK)
@@ -280,7 +315,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                     auto lse =
                         make_static_distributed_tensor<LSEDataType>(m.get_tile_distribution());
 
-                    set_tile(lse, -numeric<SMPLComputeDataType>::infinity());
+                    set_tile(lse, sink_value);
 
                     store_tile(lse_dram_window_tmp, tile_elementwise_in(lse_element_func, lse));
                 }
@@ -393,7 +428,7 @@ struct BlockFmhaPipelineQRKSVSAsync
             __builtin_amdgcn_s_barrier();
 
             const auto bias_tile = load_tile(bias_dram_window); // load bias tile
-            auto v_buf           = load_tile(v_dram_window, bool_constant<false>{});
+            auto v_buf           = load_tile(v_dram_window, bool_constant<ScalarHead>{});
             __builtin_amdgcn_sched_barrier(0);
             { // tail
                 gemm_0(s_acc,
@@ -450,9 +485,10 @@ struct BlockFmhaPipelineQRKSVSAsync
             else
             {
                 s_acc = tile_elementwise_in(s_acc_element_func, s_acc);
-#if !CK_TILE_FMHA_FWD_FAST_EXP2
-                tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, s_acc);
+#if CK_TILE_FMHA_FWD_FAST_EXP2
+                if constexpr(kScaleBeforeMax)
 #endif
+                    tile_elementwise_inout([&scale_s](auto& x) { x = x * scale_s; }, s_acc);
             }
             move_tile_window(bias_dram_window, {0, kN0});
             if constexpr(kPadSeqLenK || FmhaMask::IsMasking)
@@ -469,7 +505,10 @@ struct BlockFmhaPipelineQRKSVSAsync
                         s_acc, -numeric<SMPLComputeDataType>::infinity(), [&](auto tile_idx) {
                             const auto row = q_origin.at(number<0>{}) + tile_idx.at(number<0>{});
                             const auto col = k_origin.at(number<0>{}) + tile_idx.at(number<1>{});
-                            return mask.IsOutOfBound(row, col);
+                            if constexpr(kHasSink && FmhaMask::IsMasking)
+                                return mask.IsOutOfSinkBound(row, col);
+                            else
+                                return mask.IsOutOfBound(row, col);
                         });
                 }
             }
@@ -481,7 +520,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                 f_max,
                 -numeric<SMPLComputeDataType>::infinity()); // m_local = rowmax(S{j})
             // [HCU移植] 上游为 block_tile_reduce_sync，改为 MMAC 16-lane 行规约（见 block_fmha_pipeline_reduce.hpp）。
-            fmha_reduce_sync_16lane(m_local, f_max);
+            fmha_reduce_sync_16lane<QDataType>(m_local, f_max);
 
             const auto m_old = m; // m{j-1}
             tile_elementwise_inout(
@@ -522,7 +561,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                 move_tile_window(
                     v_dram_window,
                     {0, kK1}); // will have scratch if move this right after load_tile(v_dram)...
-                v_buf = load_tile(v_dram_window, bool_constant<false>{}); // load next v_buf
+                v_buf = load_tile(v_dram_window, bool_constant<ScalarHead>{}); // load next v_buf
             }
             __builtin_amdgcn_sched_barrier(0);
 
@@ -551,8 +590,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                 sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
                     constexpr auto i_j_idx = make_tuple(idx0, idx1);
 #if CK_TILE_FMHA_FWD_FAST_EXP2
-                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                                 BiasEnum == BlockAttentionBiasEnum::ALIBI)
+                    if constexpr(kScaleBeforeMax)
                     {
                         p_compute(i_j_idx) = exp2(s[i_j_idx] - get_validated_m(m[i_idx]));
                     }
@@ -569,7 +607,7 @@ struct BlockFmhaPipelineQRKSVSAsync
             auto rowsum_p = block_tile_reduce<SMPLComputeDataType>(
                 p_compute, sequence<1>{}, f_sum, SMPLComputeDataType{0}); // rowsum(Pcompute{j})
 
-            fmha_reduce_sync_16lane(rowsum_p, f_sum);
+            fmha_reduce_sync_16lane<QDataType>(rowsum_p, f_sum);
 
             // l{j}, Oacc{j}
             constexpr auto o_spans = decltype(o_acc)::get_distributed_spans();
@@ -577,8 +615,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                 constexpr auto i_idx = make_tuple(idx0);
 #if CK_TILE_FMHA_FWD_FAST_EXP2
                 const auto tmp = [&]() {
-                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                                 BiasEnum == BlockAttentionBiasEnum::ALIBI)
+                    if constexpr(kScaleBeforeMax)
                     {
                         return exp2(m_old[i_idx] - get_validated_m(m[i_idx]));
                     }
@@ -607,7 +644,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                     reinterpret_cast<char*>(smem_ptr) + Policy::template GetSmemSizeKV<Problem>();
                 dropout.template Run<decltype(gemm_0), SMPLComputeDataType, RandValOutputDataType>(
                     randval_ptr,
-                    seqlen_k_start + i_total_loops * kN0,
+                    k_dram_block_window.get_window_origin().at(number<0>{}),
                     p_compute,
                     randval_dram_window);
             }
@@ -647,20 +684,14 @@ struct BlockFmhaPipelineQRKSVSAsync
                 constexpr index_t kRowStride = kN0;
                 int lane = get_lane_id();
 
-                // Write: QK CWarpTensor -> LDS row-major (row, col). gfx938/gfx946 use the
-                // LitLts C layout; gfx928/gfx92a/gfx936 use the basic MMAC C layout.
-                for (int r = 0; r < 4; r++) {
-#if defined(__gfx938__) || defined(__gfx946__)
-                    int m_row = 4 * (lane / 16) + r;
-#else
-                    int m_row = lane % 16;
-#endif
-                    for (int c = 0; c < 4; c++) {
-#if defined(__gfx938__) || defined(__gfx946__)
-                        int n_col = c * 16 + lane % 16;
-#else
-                        int n_col = c * 16 + r * 4 + lane / 16;
-#endif
+                // Match the row reduction to the actual QK MMAC layout.
+                constexpr bool lit_lts = fmha_use_lit_lts<QDataType>;
+                for(int r = 0; r < 4; ++r)
+                {
+                    const int m_row = lit_lts ? 4 * (lane / 16) + r : lane % 16;
+                    for(int c = 0; c < 4; ++c)
+                    {
+                        const int n_col = c * 16 + (lit_lts ? lane % 16 : r * 4 + lane / 16);
                         scratch[m_row * kRowStride + n_col] = bridge_tile.get_thread_buffer()[c * 4 + r];
                     }
                 }
@@ -669,10 +700,14 @@ struct BlockFmhaPipelineQRKSVSAsync
                 __builtin_amdgcn_s_barrier();
                 __builtin_amdgcn_sched_barrier(0);
 
-                // Read: LDS row-major -> PV AWarpTensor layout
-                for (int k = 0; k < 16; k++) {
-                    bridge_tile.get_thread_buffer()[k] =
-                        scratch[(lane % 16) * kRowStride + (lane / 16) * 16 + k];
+                // Each PV step partitions its own K interval across four lane groups.
+                constexpr index_t kPerLane = kK1 / 4;
+                for(int step = 0; step < k1_loops; ++step)
+                {
+                    const auto col = step * kK1 + (lane / 16) * kPerLane;
+                    for(int k = 0; k < kPerLane; ++k)
+                        bridge_tile.get_thread_buffer()[step * kPerLane + k] =
+                            scratch[(lane % 16) * kRowStride + col + k];
                 }
             };
             bridge_p(p);
@@ -689,7 +724,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                 static_for<0, k1_loops - 1, 1>{}([&](auto i_k1) {
                     if constexpr(i_k1 != 0 && i_k1 < k1_loops - 1)
                     {
-                        v_buf = load_tile(v_dram_window, bool_constant<false>{}); // load next v_buf
+                        v_buf = load_tile(v_dram_window, bool_constant<ScalarHead>{}); // load next v_buf
                     }
                     block_sync_lds();
                     gemm_1(o_acc,
@@ -739,8 +774,21 @@ struct BlockFmhaPipelineQRKSVSAsync
             i_total_loops++;
             if(i_total_loops < num_total_loop)
             {
-                // move K tile windows
-                move_tile_window(k_dram_block_window, {kN0, 0});
+                index_t step = kN0;
+                if constexpr(kHasSink && FmhaMask::IsMasking)
+                {
+                    if(i_total_loops == prefix_loops)
+                    {
+                        const auto gap = window_start - sink_end;
+                        step += gap;
+                        move_tile_window(v_dram_window, {0, gap});
+                        if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
+                            move_tile_window(bias_dram_window, {0, gap});
+                        if constexpr(kHasDropout)
+                            move_tile_window(randval_dram_window, {0, gap});
+                    }
+                }
+                move_tile_window(k_dram_block_window, {step, 0});
                 k_dram_window.set_window_origin(k_dram_block_window.get_window_origin());
                 if constexpr(k1_loops == 1)
                     move_tile_window(v_dram_window, {0, kN0});
@@ -796,8 +844,7 @@ struct BlockFmhaPipelineQRKSVSAsync
             sweep_tile_span(lse_spans[number<0>{}], [&, m_ = m, l_ = l](auto idx0) {
                 constexpr auto i_idx = make_tuple(idx0);
 #if CK_TILE_FMHA_FWD_FAST_EXP2
-                if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                             BiasEnum == BlockAttentionBiasEnum::ALIBI)
+                if constexpr(kScaleBeforeMax)
                 {
                     lse(i_idx) = m_[i_idx] * R_LOG2E + log(l_[i_idx]);
                 }
@@ -819,7 +866,8 @@ struct BlockFmhaPipelineQRKSVSAsync
         sweep_tile_span(o_spans[number<0>{}], [&](auto idx0) {
             constexpr auto i_idx = make_tuple(idx0);
             const auto tmp       = [&]() {
-                if constexpr(FmhaMask::IsMasking)
+                if constexpr(FmhaMask::IsMasking ||
+                             BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
                 {
                     return l[i_idx] == 0.f ? 0.f : 1 / l[i_idx];
                 }
@@ -855,7 +903,8 @@ struct BlockFmhaPipelineQRKSVSAsync
                PositionEncoding position_encoding,
                float scale_s,
                void* smem_ptr,
-               DropoutType& dropout) const
+               DropoutType& dropout,
+               float sink_value = -numeric<float>::infinity()) const
     {
         return operator()(q_dram_block_window_tmp,
                           identity{},
@@ -875,7 +924,8 @@ struct BlockFmhaPipelineQRKSVSAsync
                           position_encoding,
                           scale_s,
                           smem_ptr,
-                          dropout);
+                          dropout,
+                          sink_value);
     }
 };
 

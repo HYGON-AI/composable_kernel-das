@@ -3,6 +3,7 @@
 #pragma once
 
 #include "ck_tile/core.hpp"
+#include "ck_tile/ops/group_gemm/pipeline/bf16_convert.hpp"
 
 // Independent dense NN decode dataflow. A CTA owns every row (M<=64).
 // N waves own disjoint 32-column strips, reusing each B panel across all M
@@ -116,9 +117,7 @@ CK_TILE_DEVICE void prefetch(Srd a_srd, const uint64_t (&pairs)[Rows], Srd b_srd
 
 CK_TILE_DEVICE uint16_t to_bf16(float value)
 {
-    uint32_t bits = __builtin_bit_cast(uint32_t, value);
-    bits += 0x7fffu + ((bits >> 16) & 1u);
-    return (uint16_t)(bits >> 16);
+    return f32_to_bf16_rne_safe(value);
 }
 
 template<int Rows, int Depth, bool OperandLookahead>

@@ -16,12 +16,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <sstream>
@@ -32,6 +34,27 @@
 #include <vector>
 
 namespace {
+
+bool parse_instance_id(const std::string& text, uint32_t& id)
+{
+    const size_t first = text.find_first_not_of(" \t\r\n");
+    if(first == std::string::npos || text[first] == '-')
+        return false;
+    try
+    {
+        size_t end = 0;
+        const auto value = std::stoull(text, &end, 0);
+        if(value > std::numeric_limits<uint32_t>::max() ||
+           text.find_first_not_of(" \t\r\n", end) != std::string::npos)
+            return false;
+        id = static_cast<uint32_t>(value);
+        return true;
+    }
+    catch(const std::logic_error&)
+    {
+        return false;
+    }
+}
 
 void hip_check(hipError_t status)
 {
@@ -45,6 +68,25 @@ void api_check(int status)
         throw std::runtime_error("CK public ABI status=" + std::to_string(status));
 }
 
+enum class InitMethod
+{
+    Rand,
+    Fast,
+    Zero,
+};
+
+inline InitMethod parse_init_method(const std::string& s)
+{
+    if(s == "rand")
+        return InitMethod::Rand;
+    if(s == "fast")
+        return InitMethod::Fast;
+    if(s == "zero")
+        return InitMethod::Zero;
+    throw std::runtime_error("unknown --init=" + s + " (expected rand, fast, or zero)");
+}
+
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_INT8_ONLY)
 template <typename T>
 void fill_random_fp(std::vector<T>& dst, std::mt19937& rng, float lo = -0.75f, float hi = 0.75f)
 {
@@ -53,6 +95,16 @@ void fill_random_fp(std::vector<T>& dst, std::mt19937& rng, float lo = -0.75f, f
         v = ck_tile::type_convert<T>(dist(rng));
 }
 
+template <typename T>
+__global__ void gpu_fill_fp_fast_kernel(T* dst, size_t n)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        dst[i] = ck_tile::type_convert<T>((i & 1u) ? -0.25f : 0.25f);
+}
+#endif
+
+#if !defined(CK_TILE_GROUPED_GEMM_BENCH_BF16_ONLY)
 inline void fill_random_i8(std::vector<signed char>& dst, std::mt19937& rng)
 {
     std::uniform_int_distribution<int> dist(-3, 3);
@@ -65,6 +117,34 @@ inline void fill_random_scale(std::vector<float>& dst, std::mt19937& rng)
     std::uniform_real_distribution<float> dist(0.5f, 1.25f);
     for(auto& v : dst)
         v = dist(rng);
+}
+
+__global__ void gpu_fill_i8_fast_kernel(signed char* dst, size_t n)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        dst[i] = (i & 1u) ? static_cast<signed char>(-1) : static_cast<signed char>(1);
+}
+
+__global__ void gpu_fill_scale_one_kernel(float* dst, size_t n)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        dst[i] = 1.0f;
+}
+#endif
+
+__global__ void gpu_fill_sentinel_kernel(uint16_t* dst, size_t n, uint16_t sentinel)
+{
+    const size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    for(size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += stride)
+        dst[i] = sentinel;
+}
+
+inline unsigned gpu_init_grid(size_t n)
+{
+    const size_t blocks = (n + 255) / 256;
+    return static_cast<unsigned>(blocks < 4096 ? (blocks > 0 ? blocks : 1) : 4096);
 }
 
 struct Stream
@@ -152,6 +232,8 @@ struct BenchOptions
     std::string output_dtype   = "bf16";
     std::string backend        = "ck";
     std::string scale          = "rowcol";
+    std::string init           = "rand";
+    InitMethod init_method     = InitMethod::Rand;
     int groups                 = 4;
     int m                      = 32;
     int n                      = 1024;
@@ -194,6 +276,7 @@ BenchOptions parse_options(int argc, char* argv[])
                                                 "output-dtype",
                                                 "backend",
                                                 "scale",
+                                                "init",
                                                 "groups",
                                                 "m",
                                                 "n",
@@ -232,8 +315,10 @@ BenchOptions parse_options(int argc, char* argv[])
         const auto s = text(k, "");
         if(s.empty())
             return d;
-        const unsigned long v = std::stoul(s, nullptr, 0);
-        return static_cast<uint32_t>(v);
+        uint32_t id = 0;
+        if(!parse_instance_id(s, id))
+            throw std::runtime_error("invalid --" + k + ": " + s);
+        return id;
     };
 
     BenchOptions opts;
@@ -242,6 +327,8 @@ BenchOptions parse_options(int argc, char* argv[])
     opts.output_dtype        = text("output-dtype", opts.output_dtype);
     opts.backend             = text("backend", opts.backend);
     opts.scale               = text("scale", opts.scale);
+    opts.init                = to_lower_copy(text("init", opts.init));
+    opts.init_method         = parse_init_method(opts.init);
     opts.groups              = integer("groups", opts.groups);
     opts.m                   = integer("m", opts.m);
     opts.n                   = integer("n", opts.n);
@@ -267,9 +354,13 @@ BenchOptions parse_options(int argc, char* argv[])
             std::string tok;
             while(std::getline(ss, tok, ','))
             {
-                if(!tok.empty())
-                    opts.instance_ids.push_back(static_cast<uint32_t>(std::stoul(tok, nullptr, 0)));
+                uint32_t id = 0;
+                if(!parse_instance_id(tok, id))
+                    throw std::runtime_error("invalid --instance-ids token: " + tok);
+                opts.instance_ids.push_back(id);
             }
+            if(ids_str.back() == ',')
+                throw std::runtime_error("invalid --instance-ids: trailing comma");
         }
     }
     opts.instance_name       = text("instance-name", opts.instance_name);
@@ -278,7 +369,7 @@ BenchOptions parse_options(int argc, char* argv[])
     opts.json                = integer("json", opts.json);
 
     if(opts.validate < 0 || opts.validate > 2)
-        throw std::runtime_error("--validate must be 0 (off), 1 (CPU), or 2 (GPU)");
+        throw std::runtime_error("--validate must be 0 (off), 1 (GPU), or 2 (CPU)");
     if(opts.groups < 1 || opts.m < 1 || opts.n < 1 || opts.k < 1 || opts.warmup < 0 ||
        opts.repeat < 1 || opts.correctness_repeats < (opts.validate == 0 ? 0 : 1) ||
        opts.validation_elements < 0)
@@ -364,19 +455,36 @@ bool lookup_tuning_table(const std::string& table_path,
     if(!fin)
         throw std::runtime_error("failed to open --tuning-table=" + table_path);
 
+    size_t line_number = 0;
     std::string header_line;
     while(std::getline(fin, header_line))
     {
-        if(!header_line.empty() && header_line[0] != '#')
+        ++line_number;
+        const auto first = header_line.find_first_not_of(" \t\r");
+        if(first != std::string::npos && header_line[first] != '#')
             break;
     }
-    if(header_line.empty())
+    if(!fin)
         return false;
+
+    auto warn_column = [&](const char* column, const char* reason) {
+        std::cerr << "WARN tuning table " << table_path << ':' << line_number
+                  << " column " << column << ": " << reason << '\n';
+    };
 
     const auto headers = parse_csv_row(header_line);
     std::unordered_map<std::string, size_t> col_idx;
     for(size_t i = 0; i < headers.size(); ++i)
         col_idx[to_lower_copy(headers[i])] = i;
+
+    for(const char* column : {"groups", "m", "n", "k", "winner_instance_id"})
+    {
+        if(col_idx.find(column) == col_idx.end())
+        {
+            warn_column(column, "missing required column");
+            return false;
+        }
+    }
 
     auto get_col = [&](const std::vector<std::string>& row, const char* name) -> std::string {
         const auto it = col_idx.find(name);
@@ -395,10 +503,13 @@ bool lookup_tuning_table(const std::string& table_path,
     std::string line;
     while(std::getline(fin, line))
     {
-        if(line.empty() || line[0] == '#')
+        ++line_number;
+        const auto first = line.find_first_not_of(" \t\r");
+        if(first == std::string::npos || line[first] == '#')
             continue;
         const auto row = parse_csv_row(line);
-        if(row.size() < 8)
+        const std::string st = to_lower_copy(get_col(row, "status"));
+        if(!st.empty() && st != "ok" && st != "pass")
             continue;
         const std::string r_arch = to_lower_copy(normalize_arch_name(get_col(row, "arch")));
         if(!r_arch.empty() && r_arch != want_arch)
@@ -411,22 +522,38 @@ bool lookup_tuning_table(const std::string& table_path,
         const std::string r_quant = to_lower_copy(get_col(row, "quant_mode"));
         if(!r_quant.empty() && r_quant != want_quant)
             continue;
-        const std::string r_ud = get_col(row, "uniform_dense");
-        if(!r_ud.empty() && std::stoi(r_ud) != key.uniform_dense)
+        auto read_integer = [&](const char* column, int& value, bool optional = false) {
+            const std::string cell = get_col(row, column);
+            if(optional && cell.empty())
+                return true;
+            const char* end = cell.data() + cell.size();
+            const auto parsed = std::from_chars(cell.data(), end, value);
+            if(parsed.ec != std::errc{} || parsed.ptr != end ||
+               (optional ? (value != 0 && value != 1) : value <= 0))
+            {
+                warn_column(column, "invalid integer");
+                return false;
+            }
+            return true;
+        };
+
+        int uniform_dense = key.uniform_dense;
+        int groups = 0, m = 0, n = 0, k = 0;
+        if(!read_integer("uniform_dense", uniform_dense, true) ||
+           !read_integer("groups", groups) || !read_integer("m", m) ||
+           !read_integer("n", n) || !read_integer("k", k))
             continue;
-        if(std::stoi(get_col(row, "groups")) != key.groups ||
-           std::stoi(get_col(row, "m")) != key.m ||
-           std::stoi(get_col(row, "n")) != key.n ||
-           std::stoi(get_col(row, "k")) != key.k)
+        if(uniform_dense != key.uniform_dense || groups != key.groups ||
+           m != key.m || n != key.n || k != key.k)
             continue;
 
-        const std::string st = to_lower_copy(get_col(row, "status"));
-        if(!st.empty() && st != "ok" && st != "pass")
+        uint32_t id = 0;
+        if(!parse_instance_id(get_col(row, "winner_instance_id"), id) || id == 0)
+        {
+            warn_column("winner_instance_id", "invalid instance ID");
             continue;
-        const std::string id_str = get_col(row, "winner_instance_id");
-        if(id_str.empty())
-            continue;
-        out.instance_id    = static_cast<uint32_t>(std::stoul(id_str, nullptr, 0));
+        }
+        out.instance_id    = id;
         out.canonical_name = get_col(row, "winner_canonical_name");
         out.instance_name  = get_col(row, "winner_instance_name");
         out.status         = st;
@@ -973,13 +1100,34 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        std::mt19937 rng(0x5A170001u + static_cast<uint32_t>(seed));
-        fill_random_fp(a, rng);
-        fill_random_fp(b, rng);
-        da.ToDevice(a.data());
-        db.ToDevice(b.data());
-        std::fill(c.begin(), c.end(), sentinel);
-        dc.ToDevice(c.data());
+        if(opts.init_method == InitMethod::Zero)
+        {
+            hip_check(hipMemsetAsync(da.GetDeviceBuffer(), 0, a.size() * sizeof(T), stream.value));
+            hip_check(hipMemsetAsync(db.GetDeviceBuffer(), 0, b.size() * sizeof(T), stream.value));
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else if(opts.init_method == InitMethod::Fast)
+        {
+            gpu_fill_fp_fast_kernel<T><<<gpu_init_grid(a.size()), 256, 0, stream.value>>>(
+                static_cast<T*>(da.GetDeviceBuffer()), a.size());
+            gpu_fill_fp_fast_kernel<T><<<gpu_init_grid(b.size()), 256, 0, stream.value>>>(
+                static_cast<T*>(db.GetDeviceBuffer()), b.size());
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else
+        {
+            std::mt19937 rng(0x5A170001u + static_cast<uint32_t>(seed));
+            fill_random_fp(a, rng);
+            fill_random_fp(b, rng);
+            da.ToDevice(a.data());
+            db.ToDevice(b.data());
+            std::fill(c.begin(), c.end(), sentinel);
+            dc.ToDevice(c.data());
+        }
     };
 
     fill(0);
@@ -1002,6 +1150,11 @@ int run_w16a16_v1_impl(const BenchOptions& opts)
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
+        if(opts.init_method != InitMethod::Rand)
+        {
+            da.FromDevice(a.data());
+            db.FromDevice(b.data());
+        }
         dc.FromDevice(c.data());
 
         size_t checked = 0, failed = 0;
@@ -1356,17 +1509,44 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        std::mt19937 rng(0x5A170002u + static_cast<uint32_t>(seed));
-        fill_random_i8(a, rng);
-        fill_random_i8(b, rng);
-        fill_random_scale(sa, rng);
-        fill_random_scale(sb, rng);
-        da.ToDevice(a.data());
-        db.ToDevice(b.data());
-        dsa.ToDevice(sa.data());
-        dsb.ToDevice(sb.data());
-        std::fill(c.begin(), c.end(), sentinel);
-        dc.ToDevice(c.data());
+        if(opts.init_method == InitMethod::Zero)
+        {
+            hip_check(hipMemsetAsync(da.GetDeviceBuffer(), 0, a.size(), stream.value));
+            hip_check(hipMemsetAsync(db.GetDeviceBuffer(), 0, b.size(), stream.value));
+            hip_check(hipMemsetAsync(dsa.GetDeviceBuffer(), 0, sa.size() * sizeof(float), stream.value));
+            hip_check(hipMemsetAsync(dsb.GetDeviceBuffer(), 0, sb.size() * sizeof(float), stream.value));
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else if(opts.init_method == InitMethod::Fast)
+        {
+            gpu_fill_i8_fast_kernel<<<gpu_init_grid(a.size()), 256, 0, stream.value>>>(
+                static_cast<signed char*>(da.GetDeviceBuffer()), a.size());
+            gpu_fill_i8_fast_kernel<<<gpu_init_grid(b.size()), 256, 0, stream.value>>>(
+                static_cast<signed char*>(db.GetDeviceBuffer()), b.size());
+            gpu_fill_scale_one_kernel<<<gpu_init_grid(sa.size()), 256, 0, stream.value>>>(
+                static_cast<float*>(dsa.GetDeviceBuffer()), sa.size());
+            gpu_fill_scale_one_kernel<<<gpu_init_grid(sb.size()), 256, 0, stream.value>>>(
+                static_cast<float*>(dsb.GetDeviceBuffer()), sb.size());
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else
+        {
+            std::mt19937 rng(0x5A170002u + static_cast<uint32_t>(seed));
+            fill_random_i8(a, rng);
+            fill_random_i8(b, rng);
+            fill_random_scale(sa, rng);
+            fill_random_scale(sb, rng);
+            da.ToDevice(a.data());
+            db.ToDevice(b.data());
+            dsa.ToDevice(sa.data());
+            dsb.ToDevice(sb.data());
+            std::fill(c.begin(), c.end(), sentinel);
+            dc.ToDevice(c.data());
+        }
     };
 
     fill(0);
@@ -1429,6 +1609,13 @@ int run_w8a8_int8_nn_impl(const BenchOptions& opts)
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
+        if(opts.init_method != InitMethod::Rand)
+        {
+            da.FromDevice(a.data());
+            db.FromDevice(b.data());
+            dsa.FromDevice(sa.data());
+            dsb.FromDevice(sb.data());
+        }
         dc.FromDevice(c.data());
 
         size_t checked = 0, failed = 0;
@@ -1822,17 +2009,44 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
     };
 
     auto fill = [&](int seed) {
-        std::mt19937 rng(0x5A170002u + static_cast<uint32_t>(seed));
-        fill_random_i8(a, rng);
-        fill_random_i8(b, rng);
-        fill_random_scale(sa, rng);
-        fill_random_scale(sb, rng);
-        da.ToDevice(a.data());
-        db.ToDevice(b.data());
-        dsa.ToDevice(sa.data());
-        dsb.ToDevice(sb.data());
-        std::fill(c.begin(), c.end(), sentinel);
-        dc.ToDevice(c.data());
+        if(opts.init_method == InitMethod::Zero)
+        {
+            hip_check(hipMemsetAsync(da.GetDeviceBuffer(), 0, a.size(), stream.value));
+            hip_check(hipMemsetAsync(db.GetDeviceBuffer(), 0, b.size(), stream.value));
+            hip_check(hipMemsetAsync(dsa.GetDeviceBuffer(), 0, sa.size() * sizeof(float), stream.value));
+            hip_check(hipMemsetAsync(dsb.GetDeviceBuffer(), 0, sb.size() * sizeof(float), stream.value));
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else if(opts.init_method == InitMethod::Fast)
+        {
+            gpu_fill_i8_fast_kernel<<<gpu_init_grid(a.size()), 256, 0, stream.value>>>(
+                static_cast<signed char*>(da.GetDeviceBuffer()), a.size());
+            gpu_fill_i8_fast_kernel<<<gpu_init_grid(b.size()), 256, 0, stream.value>>>(
+                static_cast<signed char*>(db.GetDeviceBuffer()), b.size());
+            gpu_fill_scale_one_kernel<<<gpu_init_grid(sa.size()), 256, 0, stream.value>>>(
+                static_cast<float*>(dsa.GetDeviceBuffer()), sa.size());
+            gpu_fill_scale_one_kernel<<<gpu_init_grid(sb.size()), 256, 0, stream.value>>>(
+                static_cast<float*>(dsb.GetDeviceBuffer()), sb.size());
+            gpu_fill_sentinel_kernel<<<gpu_init_grid(c.size()), 256, 0, stream.value>>>(
+                static_cast<uint16_t*>(dc.GetDeviceBuffer()), c.size(), sentinel);
+            hip_check(hipGetLastError());
+        }
+        else
+        {
+            std::mt19937 rng(0x5A170002u + static_cast<uint32_t>(seed));
+            fill_random_i8(a, rng);
+            fill_random_i8(b, rng);
+            fill_random_scale(sa, rng);
+            fill_random_scale(sb, rng);
+            da.ToDevice(a.data());
+            db.ToDevice(b.data());
+            dsa.ToDevice(sa.data());
+            dsb.ToDevice(sb.data());
+            std::fill(c.begin(), c.end(), sentinel);
+            dc.ToDevice(c.data());
+        }
     };
 
     fill(0);
@@ -1856,6 +2070,13 @@ int run_w8a8_int8_nt_impl(const BenchOptions& opts)
         fill(rep);
         launch_ck();
         hip_check(hipStreamSynchronize(stream.value));
+        if(opts.init_method != InitMethod::Rand)
+        {
+            da.FromDevice(a.data());
+            db.FromDevice(b.data());
+            dsa.FromDevice(sa.data());
+            dsb.FromDevice(sb.data());
+        }
         dc.FromDevice(c.data());
 
         size_t checked = 0, failed = 0;
@@ -2050,6 +2271,15 @@ const std::map<ImplKey, ImplHandler>& get_dispatch_table()
     return table;
 }
 
+std::string unsupported_combination(const BenchOptions& opts)
+{
+    std::string message = "unsupported (dtype=" + opts.dtype + ", layout=" + opts.layout +
+                          "); supported:";
+    for(const auto& entry : get_dispatch_table())
+        message += " " + entry.first.first + "/" + entry.first.second;
+    return message;
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -2065,14 +2295,28 @@ int main(int argc, char* argv[])
                 throw std::runtime_error("failed to open --cases-file=" + opts.cases_file);
             std::string line;
             int failures = 0;
+            size_t line_number = 0;
             while(std::getline(fin, line))
             {
-                if(line.empty() || line[0] == '#')
+                ++line_number;
+                const auto first = line.find_first_not_of(" \t\r");
+                if(first == std::string::npos || line[first] == '#')
                     continue;
                 std::istringstream iss(line);
                 std::string case_id;
-                if(!(iss >> case_id >> opts.dtype >> opts.layout >> opts.groups >> opts.m >> opts.n >> opts.k))
+                const bool parsed = static_cast<bool>(
+                    iss >> case_id >> opts.dtype >> opts.layout >> opts.groups >> opts.m >>
+                    opts.n >> opts.k);
+                iss >> std::ws;
+                if(!parsed || (iss.peek() != std::char_traits<char>::eof() && iss.peek() != '#') ||
+                   opts.groups <= 0 || opts.m <= 0 || opts.n <= 0 || opts.k <= 0)
+                {
+                    ++failures;
+                    std::cerr << "WARN cases file " << opts.cases_file << ':' << line_number
+                              << ": invalid case; expected ID DTYPE LAYOUT and positive G M N K"
+                              << '\n';
                     continue;
+                }
                 std::cout << "CASE id=" << case_id << " dtype=" << opts.dtype
                           << " layout=" << opts.layout << " g=" << opts.groups
                           << " m=" << opts.m << " n=" << opts.n << " k=" << opts.k << std::endl;
@@ -2080,7 +2324,7 @@ int main(int argc, char* argv[])
                 {
                     const auto it = table.find(ImplKey{opts.dtype, opts.layout});
                     if(it == table.end())
-                        throw std::runtime_error("unsupported (dtype=" + opts.dtype + ", layout=" + opts.layout + ")");
+                        throw std::runtime_error(unsupported_combination(opts));
                     it->second(opts);
                 }
                 catch(const std::exception& e)
@@ -2094,9 +2338,7 @@ int main(int argc, char* argv[])
         const auto it = table.find(ImplKey{opts.dtype, opts.layout});
         if(it == table.end())
         {
-            throw std::runtime_error("unsupported (dtype=" + opts.dtype +
-                                     ", layout=" + opts.layout +
-                                     "); supported: fp16/NN, fp16/NT, bf16/NN, bf16/NT, int8/NN, int8/NT");
+            throw std::runtime_error(unsupported_combination(opts));
         }
         return it->second(opts);
     }

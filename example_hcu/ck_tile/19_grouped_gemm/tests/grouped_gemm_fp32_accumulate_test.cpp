@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <type_traits>
@@ -167,14 +169,18 @@ void run_case(int m, int n, const std::vector<std::int64_t>& lengths, bool large
     // Ordinary launches warm up occupancy before capturing the same stream.
     launch.num_cu = 1;
     enqueue();
-    launch.num_cu = 0;
+    launch.num_cu = std::numeric_limits<std::uint32_t>::max();
     enqueue();
+    launch.num_cu = 0;
     HIP_CHECK_ERROR(hipStreamSynchronize(stream));
     hipGraph_t graph;
     hipGraphExec_t executable;
     HIP_CHECK_ERROR(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
     enqueue();
     HIP_CHECK_ERROR(hipStreamEndCapture(stream, &graph));
+    std::size_t node_count = 0;
+    HIP_CHECK_ERROR(hipGraphGetNodes(graph, nullptr, &node_count));
+    require(node_count == 2, "Expected one descriptor builder and one persistent GEMM");
     HIP_CHECK_ERROR(hipGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
 
     std::vector<float> actual(c_size);
@@ -280,6 +286,110 @@ void run_overwrite_case(int dtype)
     std::cout << "LEGACY_OVERWRITE_PASS dtype=" << dtype << '\n';
 }
 
+// Non-dyadic source values are rounded to the actual input dtype first.
+// Compare every output element with a double-precision CPU dot product.
+template <typename T, int M = 130, int N = 258>
+void run_rounded_input_case()
+{
+    constexpr int m = M, n = N, stride_c = M + 2;
+    constexpr std::size_t guard = 16;
+    const std::vector<std::int64_t> lengths{0, 1, 63, 65, 129, 257, 0};
+    const int groups = static_cast<int>(lengths.size());
+    std::vector<std::int64_t> offsets(groups + 1, 0);
+    std::partial_sum(lengths.begin(), lengths.end(), offsets.begin() + 1);
+    const int capacity = static_cast<int>(offsets.back());
+    const std::size_t c_size = 2 * guard + static_cast<std::size_t>(groups) * n * stride_c;
+    std::vector<T> a(static_cast<std::size_t>(capacity) * m);
+    std::vector<T> b(static_cast<std::size_t>(capacity) * n);
+    std::vector<float> initial(c_size), actual(c_size);
+    std::uint32_t state = 1729;
+    const auto next = [&] {
+        state = state * 1664525u + 1013904223u;
+        return static_cast<float>(static_cast<int>(state % 2001) - 1000) / 997.0f;
+    };
+    for(auto& value : a)
+        value = ck_tile::type_convert<T>(next());
+    for(auto& value : b)
+        value = ck_tile::type_convert<T>(next());
+    for(auto& value : initial)
+        value = next();
+    std::vector<double> dots(c_size, 0);
+    for(int g = 0; g < groups; ++g)
+        for(int row = 0; row < n; ++row)
+            for(int col = 0; col < m; ++col)
+                for(auto k = offsets[g]; k < offsets[g + 1]; ++k)
+                    dots[guard + (static_cast<std::size_t>(g) * n + row) * stride_c + col] +=
+                        static_cast<double>(ck_tile::type_convert<float>(a[k * m + col])) *
+                        ck_tile::type_convert<float>(b[k * n + row]);
+    ck_tile::DeviceMem a_mem(a.size() * sizeof(T)), b_mem(b.size() * sizeof(T));
+    ck_tile::DeviceMem c_mem(c_size * sizeof(float));
+    ck_tile::DeviceMem lengths_mem(lengths.size() * sizeof(std::int64_t));
+    ck_tile::DeviceMem offsets_mem(offsets.size() * sizeof(std::int64_t));
+    ck_tile::DeviceMem args_mem(groups * sizeof(ck_tile::GemmTransKernelArg));
+    a_mem.ToDevice(a.data());
+    b_mem.ToDevice(b.data());
+    c_mem.ToDevice(initial.data());
+    lengths_mem.ToDevice(lengths.data());
+    offsets_mem.ToDevice(offsets.data());
+    hipStream_t stream = nullptr;
+    HIP_CHECK_ERROR(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
+    build_accumulate_args<<<1, 256, 0, stream>>>(
+        static_cast<ck_tile::GemmTransKernelArg*>(args_mem.GetDeviceBuffer()),
+        static_cast<const T*>(a_mem.GetDeviceBuffer()),
+        static_cast<const T*>(b_mem.GetDeviceBuffer()),
+        static_cast<float*>(c_mem.GetDeviceBuffer()) + guard,
+        static_cast<const std::int64_t*>(lengths_mem.GetDeviceBuffer()),
+        static_cast<const std::int64_t*>(offsets_mem.GetDeviceBuffer()),
+        groups, m, n, stride_c);
+    ck_tile_hcu_grouped_gemm_problem_v1 problem{};
+    problem.struct_size = sizeof(problem);
+    problem.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+    problem.data_type = std::is_same_v<T, ck_tile::bf16_t>
+                            ? CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1
+                            : CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1;
+    problem.layout = CK_TILE_HCU_GROUPED_GEMM_LAYOUT_TN_V1;
+    problem.group_count = groups;
+    problem.problem_flags = CK_TILE_HCU_GROUPED_GEMM_PROBLEM_FP32_TRANSPOSED_ACCUMULATE_V1 |
+                            CK_TILE_HCU_GROUPED_GEMM_PROBLEM_MAY_HAVE_EMPTY_GROUPS_V1 |
+                            CK_TILE_HCU_GROUPED_GEMM_PROBLEM_GROUP_LENGTHS_RAGGED_V1;
+    problem.m = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, m};
+    problem.n = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_COMMON_V1, 0, n};
+    problem.k = {CK_TILE_HCU_GROUPED_GEMM_DIMENSION_DEVICE_LENGTHS_WITH_CAPACITY_V1, 0, capacity};
+    ck_tile_hcu_grouped_gemm_launch_v1 launch{};
+    launch.struct_size = sizeof(launch);
+    launch.abi_version = CK_TILE_HCU_GROUPED_GEMM_DEVICE_ARGS_ABI_VERSION;
+    launch.device_args = args_mem.GetDeviceBuffer();
+    launch.stream = stream;
+    double max_error = 0;
+    for(int repeat = 1; repeat <= 3; ++repeat)
+    {
+        require(ck_tile_hcu_grouped_gemm_run_device_args_v1(&problem, &launch, nullptr) == 0,
+                "rounded-input launch failed");
+        HIP_CHECK_ERROR(hipMemcpyAsync(actual.data(), c_mem.GetDeviceBuffer(),
+                                      c_size * sizeof(float), hipMemcpyDeviceToHost, stream));
+        HIP_CHECK_ERROR(hipStreamSynchronize(stream));
+        for(std::size_t i = 0; i < c_size; ++i)
+        {
+            const double expected = initial[i] + repeat * dots[i];
+            const double error = std::abs(actual[i] - expected);
+            max_error = std::max(max_error, error);
+            const auto position = i >= guard ? i - guard : 0;
+            const bool untouched = i < guard || i >= c_size - guard ||
+                                   position % stride_c >= m ||
+                                   lengths[position / stride_c / n] == 0;
+            // All untouched locations (empty groups, row padding, guards)
+            // must retain the exact initial FP32 bit pattern.
+            require(std::isfinite(actual[i]) &&
+                        (untouched ? std::memcmp(&actual[i], &initial[i], sizeof(float)) == 0
+                                      : error <= 1.0e-4 + 2.0e-5 * std::abs(expected)),
+                    "rounded-input CPU reference / guard mismatch");
+        }
+    }
+    HIP_CHECK_ERROR(hipStreamDestroy(stream));
+    std::cout << "ROUNDED_INPUT_PASS dtype=" << problem.data_type << " m=" << m << " n=" << n
+              << " max_abs_error=" << max_error << " atol=1e-4 rtol=2e-5" << '\n';
+}
+
 } // namespace
 
 int main()
@@ -296,6 +406,20 @@ int main()
         run_case<ck_tile::half_t>(2048, 4096, {16384, 16384, 16384, 16384}, true);
         run_overwrite_case<ck_tile::bf16_t>(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_BF16_V1);
         run_overwrite_case<ck_tile::half_t>(CK_TILE_HCU_GROUPED_GEMM_DATA_TYPE_FP16_V1);
+        run_rounded_input_case<ck_tile::bf16_t>();
+        run_rounded_input_case<ck_tile::half_t>();
+        run_case<ck_tile::bf16_t>(256, 512, {0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 257});
+        run_case<ck_tile::half_t>(256, 512, {0, 1, 63, 64, 65, 127, 128, 129, 191, 192, 193, 257});
+        // With num_cu=1 the same block must switch LDS layouts in both directions,
+        // including across an empty group whose output must be preserved.
+        run_case<ck_tile::bf16_t>(256, 512, {129, 1, 0, 65, 64, 257});
+        run_case<ck_tile::half_t>(256, 512, {129, 1, 0, 65, 64, 257});
+        run_rounded_input_case<ck_tile::bf16_t, 256, 256>();
+        run_rounded_input_case<ck_tile::half_t, 256, 256>();
+        run_case<ck_tile::bf16_t>(128, 256, {1, 64, 65, 128, 129, 192, 193, 256, 257});
+        run_case<ck_tile::half_t>(128, 256, {1, 64, 65, 128, 129, 192, 193, 256, 257});
+        run_case<ck_tile::bf16_t>(2048, 4096, {0, 1, 63, 65472}, true);
+        run_case<ck_tile::half_t>(2048, 4096, {0, 1, 63, 65472}, true);
         return 0;
     }
     catch(const std::exception& error)

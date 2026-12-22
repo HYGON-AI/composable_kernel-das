@@ -830,13 +830,14 @@ struct BlockDropoutBwdReplayHcu
                     get_x_indices_from_distributed_indices(p.get_tile_distribution(), idx);
                 const auto m = start_m + coord.at(number<0>{});
                 const auto n = start_n + coord.at(number<1>{});
+                // Only gfx938 replays the 16-bit LitLts layout. FP32/TF32 use basic MMAC.
 #if defined(__gfx938__)
-                const auto lane = n % 16 + 16 * ((m % 16) / 4);
-                const auto byte = (m % 4) * 4 + (n % 64) / 16;
+                constexpr bool lit_lts = !std::is_same_v<typename BlockGemm::ADataType, float>;
 #else
-                const auto lane = m % 16 + 16 * (n % 4);
-                const auto byte = (n % 64) / 4;
+                constexpr bool lit_lts = false;
 #endif
+                const auto lane = lit_lts ? n % 16 + 16 * ((m % 16) / 4) : m % 16 + 16 * (n % 4);
+                const auto byte = lit_lts ? (m % 4) * 4 + (n % 64) / 16 : (n % 64) / 4;
                 const unsigned long long subsequence =
                     static_cast<unsigned long long>(m / 16) |
                     (static_cast<unsigned long long>(n / 64) << 32);

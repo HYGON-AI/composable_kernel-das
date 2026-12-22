@@ -184,22 +184,26 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
         const auto k_origin = k_dram_window.get_window_origin();
         // Early termination
-        const auto [seqlen_q_start, seqlen_q_end] =
-            mask.GetTileRangeAlongY(k_origin.at(number<0>{}), number<kM0>{}, number<kN0>{});
+        const auto [seqlen_q_start, seqlen_q_end] = [&]() {
+            if constexpr(kHasBiasGrad && FmhaMask::IsMasking)
+            {
+                // Every dBias entry has a single owner, including fully masked tiles.
+                // Process those rows so they are explicitly written as zero.
+                const auto rows = q_dram_block_window_tmp.get_bottom_tensor_view()
+                                      .get_tensor_descriptor()
+                                      .get_length(number<0>{});
+                return make_tuple(index_t{0}, rows);
+            }
+            else
+                return mask.GetTileRangeAlongY(k_origin.at(number<0>{}), number<kM0>{}, number<kN0>{});
+        }();
 
         const auto num_total_loop = integer_divide_ceil(seqlen_q_end - seqlen_q_start, kM0);
 
-        // check early exit if masked and no work to do.
-        if constexpr(FmhaMask::IsMasking)
-        {
-            if(num_total_loop <= 0)
-            {
-                // Note: here dk_acc&dv_acc are all cleard, return it
-                // Note: v loaded but no fence, ignore it.
-                return make_tuple(gemm_3.MakeCOutputBlockTile(dk_acc),
-                                  gemm_1.MakeCOutputBlockTile(dv_acc));
-            }
-        }
+        // Empty query groups and fully masked tiles contribute zero dK and dV.
+        if(num_total_loop <= 0)
+            return make_tuple(gemm_3.MakeCOutputBlockTile(dk_acc),
+                              gemm_1.MakeCOutputBlockTile(dv_acc));
         KDataType* k_lds_ptr =
             static_cast<KDataType*>(static_cast<void*>(static_cast<char*>(smem_ptr)));
         auto k_lds = make_tensor_view<address_space_enum::lds>(
@@ -425,36 +429,6 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
         auto dst_reg_tensor = make_static_distributed_tensor<GemmDataType>(
             Policy::template MakeSGradTRegSliceBlockDescriptor<Problem>());
-        // Bias: HBM ->Reg ->Reg ->LDS
-        const auto bias_origin = bias_dram_block_window_tmp.get_window_origin();
-
-        auto bias_dram_window =
-            make_tile_window(bias_dram_block_window_tmp.get_bottom_tensor_view(),
-                             bias_dram_block_window_tmp.get_window_lengths(),
-                             {seqlen_q_start, bias_origin.at(number<1>{})},
-                             Policy::template MakeBiasTileDistribution<Problem>());
-
-        BiasDataType* bias_lds_ptr = static_cast<BiasDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>() +
-            Policy::template GetSmemSizeOGrad<Problem>() +
-            Policy::template GetSmemSizeOGradT<Problem>() +
-            Policy::template GetSmemSizeQ<Problem>() + Policy::template GetSmemSizeLSE<Problem>() +
-            Policy::template GetSmemSizeD<Problem>()));
-
-        auto bias_lds = make_tensor_view<address_space_enum::lds>(
-            bias_lds_ptr, Policy::template MakeBiasLdsBlockDescriptor<Problem>());
-
-        auto bias_lds_write_window =
-            make_tile_window(bias_lds, make_tuple(number<kM0>{}, number<kN0>{}), {0, 0});
-
-        auto bias_s_lds_read_window =
-            make_tile_window(bias_lds_write_window.get_bottom_tensor_view(),
-                             bias_lds_write_window.get_window_lengths(),
-                             bias_lds_write_window.get_window_origin(),
-                             Policy::template MakeBiasSTileDistribution<decltype(gemm_0)>());
-
-        static_assert(std::is_same_v<BiasDataType, BiasGradDataType>,
-                      "BiasDataType and BiasGradDataType should be the same!");
 
         // LSE: HBM -> LDS ->Reg
         auto lse_dram_window = make_tile_window(
@@ -502,8 +476,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
         auto randval_dram_window = dropout.template MakeRandvalDramWindow<decltype(gemm_0), false>(
             randval_dram_block_window_tmp, seqlen_q_start);
 
-        // BiasGrad
-        // Reg ->LDS ->Reg ->HBM
+        // dBias uses the same logical (query, key) layout as dS.
         const auto dbias_origin = dbias_dram_block_window_tmp.get_window_origin();
 
         auto dbias_dram_window =
@@ -515,12 +488,6 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             make_tile_window(debug_dump_dram_block_window_tmp.get_bottom_tensor_view(),
                              debug_dump_dram_block_window_tmp.get_window_lengths(),
                              {seqlen_q_start, dbias_origin.at(number<1>{})}); // M/N
-
-        auto dbias_lds_read_window =
-            make_tile_window(bias_lds,
-                             make_tuple(number<kM0>{}, number<kN0>{}),
-                             {0, 0},
-                             Policy::template MakeShuffledBiasTileDistribution<Problem>());
 
         // ----------------------------Loop write out------------------------------//
         auto dq_dram_window = make_tile_window(dq_dram_block_window_tmp.get_bottom_tensor_view(),
@@ -606,42 +573,6 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             gemm_0(s_acc, q_reg_tensor, k_reg_tensor);
 
             // STAGE 2, Scale, Add bias, Mask, Softmax, Dropout
-            if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
-            {
-                const auto bias_tile    = load_tile(bias_dram_window);
-                auto shuffled_bias_tile = make_static_distributed_tensor<BiasDataType>(
-                    Policy::template MakeShuffledBiasTileDistribution<Problem>());
-                shuffle_tile(shuffled_bias_tile, bias_tile);
-                store_tile(bias_lds_write_window, shuffled_bias_tile);
-                block_sync_lds();
-                auto bias_s_tile = load_tile(bias_s_lds_read_window);
-                tile_elementwise_inout(
-                    [&](auto& x, const auto& y) {
-                        x = scale * x + log2e_v<AccDataType> * type_convert<AccDataType>(y);
-                    },
-                    s_acc,
-                    bias_s_tile);
-                move_tile_window(bias_dram_window, {kM0, 0});
-                __builtin_amdgcn_sched_barrier(0);
-            }
-            else if constexpr(BiasEnum == BlockAttentionBiasEnum::ALIBI)
-            {
-                constexpr auto s_spans = decltype(s_acc)::get_distributed_spans();
-                sweep_tile_span(s_spans[number<0>{}], [&](auto idx0) {
-                    sweep_tile_span(s_spans[number<1>{}], [&](auto idx1) {
-                        const auto tile_idx = get_x_indices_from_distributed_indices(
-                            s_acc.get_tile_distribution(), make_tuple(idx0, idx1));
-
-                        const auto row = seqlen_q_step + tile_idx.at(number<0>{});
-                        const auto col = k_origin.at(number<0>{}) + tile_idx.at(number<1>{});
-                        constexpr auto i_j_idx = make_tuple(idx0, idx1);
-
-                        s_acc(i_j_idx) *= scale;
-                        position_encoding.update(s_acc(i_j_idx), row, col);
-                    });
-                });
-            }
-
             if(debug_dump_mode == 3)
             {
                 const auto debug_tile = tile_elementwise_in(
@@ -679,15 +610,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                 sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
                     constexpr auto i_j_idx = make_tuple(idx0, idx1);
 
-                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                                 BiasEnum == BlockAttentionBiasEnum::ALIBI)
-                    {
-                        p(i_j_idx) = exp2(s_acc[i_j_idx] - row_lse);
-                    }
-                    else
-                    {
-                        p(i_j_idx) = exp2(scale * s_acc[i_j_idx] - row_lse);
-                    }
+                    p(i_j_idx) = exp2(scale * s_acc[i_j_idx] - row_lse);
                 });
             });
 
@@ -700,6 +623,23 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             // 3. p_out_main = exp2(scale * s_out_main - log2e * lse_bcast_main)
             // 4. p_out_gemm_main = cast_tile<GemmDataType>(p_out_main)，供后续 G1/dS 使用
             auto s_out_main = gemm_0.MakeCOutputBlockTile(s_acc);
+            if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
+            {
+                // Read bias directly in MMAC output order. The accumulator order differs
+                // from the logical (query, key) coordinates used by the bias tensor.
+                auto bias_window = make_tile_window(
+                    bias_dram_block_window_tmp.get_bottom_tensor_view(),
+                    bias_dram_block_window_tmp.get_window_lengths(),
+                    {seqlen_q_step, k_origin.at(number<0>{})},
+                    s_out_main.get_tile_distribution());
+                const auto bias_tile = load_tile(bias_window);
+                tile_elementwise_inout(
+                    [&](auto& x, const auto& y) {
+                        x = scale * x + log2e_v<AccDataType> * type_convert<AccDataType>(y);
+                    },
+                    s_out_main,
+                    bias_tile);
+            }
             if constexpr(kPadSeqLenK || FmhaMask::IsMasking)
             {
                 bool need_perpixel_check = mask.IsEdgeTile(
@@ -733,7 +673,21 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                     constexpr auto i_j_idx = make_tuple(idx0, idx1);
                     const auto row_lse =
                         log2e_v<LSEDataType> * get_validated_lse(lse_bcast_main[i_j_idx]);
-                    p_out_main(i_j_idx) = exp2(scale * s_out_main[i_j_idx] - row_lse);
+                    // MMAC accumulator coordinates are not logical (query, key) coordinates.
+                    // Apply ALiBi once, after the output permutation, in the same log2 units
+                    // as the scaled dot product and the broadcast LSE.
+                    auto score = s_out_main[i_j_idx];
+                    if constexpr(BiasEnum != BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
+                        score *= scale;
+                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ALIBI)
+                    {
+                        const auto tile_idx = get_x_indices_from_distributed_indices(
+                            s_out_main.get_tile_distribution(), i_j_idx);
+                        const auto row = seqlen_q_step + tile_idx.at(number<0>{});
+                        const auto col = k_origin.at(number<0>{}) + tile_idx.at(number<1>{});
+                        position_encoding.update(score, row, col);
+                    }
+                    p_out_main(i_j_idx) = exp2(score - row_lse);
                 });
             });
             if constexpr(FmhaDropout::IsDropout)
@@ -1068,12 +1022,16 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                 });
             });
 
-            // Softmax over a single valid key is independent of Q and K.
-            set_tile_if(ds_out, 0.f, [&](auto tile_idx) {
-                const auto row = seqlen_q_step + tile_idx.at(number<0>{});
-                const auto range = mask.GetTileRangeAlongX(row, number<1>{}, number<1>{});
-                return range.at(number<1>{}) - range.at(number<0>{}) <= 1;
-            });
+            // Keep the low-precision single-key correction. For FP32, a learned
+            // sink can supply a second logit even when exactly one key is visible.
+            if constexpr(!std::is_same_v<QDataType, float>)
+            {
+                set_tile_if(ds_out, 0.f, [&](auto tile_idx) {
+                    const auto row = seqlen_q_step + tile_idx.at(number<0>{});
+                    const auto range = mask.GetTileRangeAlongX(row, number<1>{}, number<1>{});
+                    return range.at(number<1>{}) - range.at(number<0>{}) <= 1;
+                });
+            }
 
             if constexpr(kHasBiasGrad)
             {
@@ -1091,13 +1049,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                         return cast_tile<BiasGradDataType>(ds_out);
                     }
                 }();
-                store_tile(bias_lds_write_window, dbias);
-                block_sync_lds();
-                auto shuffled_dbias_tile = load_tile(dbias_lds_read_window);
-                auto dbias_tile          = make_static_distributed_tensor<BiasGradDataType>(
-                    Policy::template MakeBiasTileDistribution<Problem>());
-                shuffle_tile(dbias_tile, shuffled_dbias_tile);
-                store_tile(dbias_dram_window, dbias_tile);
+                store_tile(dbias_dram_window, dbias);
                 move_tile_window(dbias_dram_window, {kM0, 0});
                 __builtin_amdgcn_sched_barrier(0);
             }

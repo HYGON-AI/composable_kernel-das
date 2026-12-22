@@ -128,6 +128,15 @@ struct transpose_vectors
                 });
             }
         }
+        else if constexpr(sizeof(S) == 4)
+        {
+            // FP32 uses scalar elements in lane-local vectors. Keep the same
+            // [NX, NY] -> [NY, NX] mapping without packed permute intrinsics.
+            static_for<0, NY, 1>{}([&](auto iy) {
+                static_for<0, NX, 1>{}(
+                    [&](auto ix) { vy_tuple(iy)(ix) = vx_tuple[ix][iy]; });
+            });
+        }
         else
         {
             static_assert(false, "not implemented");

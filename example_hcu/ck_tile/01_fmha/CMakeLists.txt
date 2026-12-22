@@ -54,8 +54,12 @@ set_directory_properties(PROPERTIES CMAKE_CONFIGURE_DEPENDS "${CODE_GEN_SCRIPTS}
 list(JOIN INST_TARGETS , FMHA_TARGETS_ARG)
 
 set(FMHA_FWD_RECEIPT "3" CACHE STRING "FMHA forward codegen integration receipt")
+set(FMHA_BWD_RECEIPT "3" CACHE STRING "FMHA backward codegen integration receipt")
 set(FMHA_FWD_OPT_DIM "64,128" CACHE STRING "Comma-separated FMHA forward head dimensions")
+set(FMHA_BWD_OPT_DIM "64,128" CACHE STRING "Comma-separated FMHA backward head dimensions")
 set(FMHA_FWD_KERNEL_FILTER "" CACHE STRING "Per-API FMHA forward codegen filters")
+option(FMHA_BWD_FP32_DEBUG_DUMP "Build FP32 backward intermediate tensor dumps" OFF)
+set(FMHA_BWD_KERNEL_FILTER "" CACHE STRING "FMHA backward dot@convert@dqdkdv codegen filters")
 
 string(REPLACE ";" "," FMHA_FWD_APIS "${FMHA_FWD_ENABLE_APIS}")
 set(FMHA_FWD_CODE_GEN_COMMON_ARGS
@@ -69,10 +73,12 @@ set(FMHA_BWD_CODE_GEN_COMMON_ARGS
   ${CMAKE_CURRENT_LIST_DIR}/generate.py
   --targets ${FMHA_TARGETS_ARG}
   --api bwd
-  --receipt 3
-  --optdim 64,128
-  # --filter fmha_bwd_dot...@fmha_bwd_convert...@fmha_bwd...
+  --receipt ${FMHA_BWD_RECEIPT}
+  --optdim ${FMHA_BWD_OPT_DIM}
 )
+if(NOT FMHA_BWD_KERNEL_FILTER STREQUAL "")
+  list(APPEND FMHA_BWD_CODE_GEN_COMMON_ARGS --filter ${FMHA_BWD_KERNEL_FILTER})
+endif()
 
 # Reduce building time by disabling instances that are not currently used in the gtests
 # TODO: Consider to use a special receipt for testing only, or even two receipts: a small subset of
@@ -80,7 +86,7 @@ set(FMHA_BWD_CODE_GEN_COMMON_ARGS
 # there is no corresponding instance for parameters).
 if(NOT FMHA_FWD_KERNEL_FILTER STREQUAL "")
   list(APPEND FMHA_FWD_CODE_GEN_COMMON_ARGS --filter ${FMHA_FWD_KERNEL_FILTER})
-elseif(BUILD_TESTING)
+elseif(BUILD_TESTING AND NOT FMHA_FWD_RECEIPT MATCHES "^(800|801|802|810|812)$")
   # Filters are in the order of FMHA_FWD_KNOWN_APIS: fwd,fwd_splitkv_combine@fwd_splitkv,fwd_appendkv,pagedkv_prefill
   list(APPEND FMHA_FWD_CODE_GEN_COMMON_ARGS --filter *_nlogits*_nskip*_nsink*,*@*_nlogits*_nbias*_nsink*,*,*_nlogits*_nskip*_pagedkv*)
 endif()
@@ -115,6 +121,7 @@ add_custom_command(
   --output_dir ${CMAKE_CURRENT_BINARY_DIR}
   DEPENDS ${CODE_GEN_SCRIPTS}
   COMMENT "Generate CK Tile FMHA FWD kernels"
+  VERBATIM
 )
 
 add_custom_command(
@@ -123,6 +130,7 @@ add_custom_command(
   --output_dir ${CMAKE_CURRENT_BINARY_DIR}
   DEPENDS ${CODE_GEN_SCRIPTS}
   COMMENT "Generate CK Tile FMHA BWD kernels"
+  VERBATIM
 )
 
 set(FMHA_FWD_INSTANCES "tile_fmha_fwd_instances")
@@ -252,6 +260,10 @@ list(APPEND FMHA_BWD_INTERFACE_COMPILE_OPTIONS -DCK_TILE_FMHA_ENABLE_DROPOUT_REF
 list(APPEND FMHA_BWD_PRIVATE_COMPILE_OPTIONS -DCK_TILE_FMHA_ENABLE_BWD_HEADERS=1)
 list(APPEND FMHA_BWD_INTERFACE_COMPILE_OPTIONS -DCK_TILE_FMHA_ENABLE_BWD_HEADERS=1)
 
+if(FMHA_BWD_FP32_DEBUG_DUMP)
+  target_compile_definitions(${FMHA_BWD_INSTANCES} PUBLIC CK_TILE_FMHA_BWD_FP32_DEBUG_DUMP=1)
+endif()
+
 target_compile_options(${FMHA_FWD_INSTANCES}
   PRIVATE ${FMHA_FWD_PRIVATE_COMPILE_OPTIONS}
   INTERFACE ${FMHA_FWD_INTERFACE_COMPILE_OPTIONS})
@@ -281,3 +293,13 @@ target_include_directories(${EXAMPLE_FMHA_BWD} PRIVATE ${CMAKE_CURRENT_LIST_DIR}
 # however, this property may affect global
 # TODO: consider codegen a makefile by us
 set_property(GLOBAL PROPERTY RULE_MESSAGES OFF)
+
+# Same-input FP32 / TF32 comparison with Torch. Only the Python harness needs Torch.
+if(("gfx936" IN_LIST INST_TARGETS OR "gfx938" IN_LIST INST_TARGETS)
+   AND FMHA_FWD_RECEIPT MATCHES "^(800|802|810|812)$"
+   AND FMHA_BWD_RECEIPT MATCHES "^(800|802|810|812)$")
+  add_executable(tile_fmha_fp32_benchmark EXCLUDE_FROM_ALL benchmark_fp32.cpp)
+  target_link_libraries(tile_fmha_fp32_benchmark PRIVATE
+    ${FMHA_FWD_INSTANCES} ${FMHA_BWD_INSTANCES})
+  target_include_directories(tile_fmha_fp32_benchmark PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+endif()
