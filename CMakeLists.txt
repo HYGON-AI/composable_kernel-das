@@ -440,6 +440,13 @@ rocm_install(FILES
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/ck/
 )
 
+# Keep the INT8 instance lists available to installed Grouped GEMM headers.
+rocm_install(FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/example_hcu/ck_tile/19_grouped_gemm/instances/w8a8_int8/w8a8_int8_nn_instances.inc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/example_hcu/ck_tile/19_grouped_gemm/instances/w8a8_int8/w8a8_int8_nt_instance_list.inc"
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/instances/w8a8_int8
+)
+
 set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
 set(CPACK_RPM_PACKAGE_LICENSE "MIT")
 set(CK_DEFAULT_PACKAGE_INSTALL_PREFIX "")

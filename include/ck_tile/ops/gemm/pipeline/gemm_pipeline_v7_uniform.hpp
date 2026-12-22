@@ -158,6 +158,12 @@ using vec8_bf16 = unsigned short __attribute__((ext_vector_type(8)));
 using vec4_fp32 = float __attribute__((ext_vector_type(4)));
 using u32x4     = int32_t __attribute__((ext_vector_type(4)));
 
+CK_TILE_DEVICE __attribute__((always_inline)) uint32_t fast_srd_stride(uint32_t pitch_bytes)
+{
+    const uint32_t clamped = (pitch_bytes > 0x2000u) ? 0x2000u : (pitch_bytes | 64u);
+    return 1u << (31 - __builtin_clz(clamped));
+}
+
 CK_TILE_DEVICE void wait_all_warp_arrived()
 {
     __builtin_amdgcn_sched_barrier(0);
@@ -249,6 +255,9 @@ CK_TILE_DEVICE void buffer_load_dwordx4_offen_lds(buffer_rsrc_t rsrc,
                                                   uint32_t soffset,
                                                   uint32_t m0)
 {
+    // LDS buffer-load soffset is wave-uniform and must reside in an SGPR.
+    soffset = __builtin_amdgcn_readfirstlane(soffset);
+
     asm volatile("s_mov_b32 m0, %[m0]\n\t"
                  "buffer_load_dwordx4 %[v], %[rsrc], %[so] offen lds\n"
                  :
@@ -264,6 +273,9 @@ CK_TILE_DEVICE void buffer_load_dwordx4_idxen_lds_t(buffer_rsrc_t rsrc,
                                                     uint32_t soffset,
                                                     uint32_t m0)
 {
+    // LDS buffer-load soffset is wave-uniform and must reside in an SGPR.
+    soffset = __builtin_amdgcn_readfirstlane(soffset);
+
     asm volatile("s_mov_b32 m0, %[m0]\n\t"
                  "buffer_load_dwordx4 %[pair], %[rsrc], %[so] idxen offen slc lds\n"
                  :
@@ -276,6 +288,9 @@ CK_TILE_DEVICE void buffer_load_dwordx4_idxen_lds(buffer_rsrc_t rsrc,
                                                   uint32_t soffset,
                                                   uint32_t m0)
 {
+    // LDS buffer-load soffset is wave-uniform and must reside in an SGPR.
+    soffset = __builtin_amdgcn_readfirstlane(soffset);
+
     asm volatile("s_mov_b32 m0, %[m0]\n\t"
                  "buffer_load_dwordx4 %[pair], %[rsrc], %[so] idxen offen lds\n"
                  :
@@ -554,13 +569,11 @@ CK_TILE_DEVICE void GemmPipelineV7Uniform<Problem, kKind>::run_tile(
         // rotation through the idxen split (index*STRIDE + row*rem + col is
         // byte-identical to row*pitch + col).
         S.a_stride_bytes    = a_stride_bytes;   // unused on the NN advance path
-        uint32_t a_stride_desc = 64u;
-        while(a_stride_desc * 2u <= (uint32_t)a_stride_bytes && a_stride_desc * 2u <= 0x3fffu)
-        {
-            a_stride_desc *= 2u;
-        }
+        const uint32_t a_stride_desc = v7u::fast_srd_stride((uint32_t)a_stride_bytes);
         const uint32_t a_off_rem = (uint32_t)a_stride_bytes - a_stride_desc;
-        S.a_pair = (uint64_t)(uint32_t)a_row_global |
+        const uint32_t a_index =
+            a_row_global < p.m ? (uint32_t)a_row_global : 0xffffffffu;
+        S.a_pair = (uint64_t)a_index |
                    ((uint64_t)((uint32_t)(a_row_global * (int)a_off_rem + a_kh * 16)) << 32);
         const uint32_t a_size_bytes = (uint32_t)((int64_t)p.m * a_stride_bytes);
         S.a_rsrc = make_buffer_rsrc(p.a_ptr, a_stride_desc, a_size_bytes, /*swizzle=*/true);
@@ -685,7 +698,7 @@ CK_TILE_DEVICE void GemmPipelineV7Uniform<Problem, kKind>::run_tile(
             (uint32_t)(((G::kPrefetchDist - 1) % G::kNumStages) * G::kLdsBytesPerStage);
         // Runtime, not constexpr: it wraps to 0 when the K extent is exactly the
         // ring's own depth (K == kNumStages * kStageK), same as the reference.
-        const int kPre4 = (S.n_stages > (int)G::kPrefetchDist - 1) ? (int)G::kPrefetchDist - 1 : 0;
+        const int kPre4 = __builtin_amdgcn_readfirstlane((S.n_stages > (int)G::kPrefetchDist - 1) ? (int)G::kPrefetchDist - 1 : 0);
         const uint32_t so_a =
             (uint32_t)(kPre4 * (int)G::kStageK *
                        (kKind == V7UniformKind::NN ? 2u : (uint32_t)S.a_stride_bytes));

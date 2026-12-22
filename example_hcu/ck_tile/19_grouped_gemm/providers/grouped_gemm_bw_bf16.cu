@@ -4,6 +4,6 @@
 // 大分块条件时选择它；两个被提升的 gfx936 BF16 NN 精确 shape 会先选择
 // fixed/fast 专用 provider，BF16 TN 则由 transposed/logical-tail provider 承担。
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-// SPDX: SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: MIT
 #define CK_TILE_GROUPED_GEMM_DEVICE_ARGS_ONLY
-#include "instances/grouped_gemm_gfx936_bf16.cpp"
+#include "instances/common/grouped_gemm_gfx936_bf16.cpp"
