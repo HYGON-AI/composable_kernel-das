@@ -3,32 +3,31 @@
 
 # fused multi-head attention
 
-This folder contains example for fmha(fused multi-head attention) using ck_tile tile-programming implementation. It is a good example to demonstrate the usage of tile-programming API, as well as illustrate the new approach to construct a kernel template and instantiate it(them) while keeping compile time fast.
+The HCU examples in `example_hcu/ck_tile/01_fmha/` run CK Tile fused multi-head attention (FMHA).
 
-## build
+## Directory layout
+
+- The example launch interfaces are [fmha_fwd.hpp](fmha_fwd.hpp) and [fmha_bwd.hpp](fmha_bwd.hpp). The [forward runner](fmha_fwd_runner.hpp) and [backward runner](fmha_bwd_runner.hpp) prepare inputs and validate results.
+- Library kernels live in [include/ck_tile/ops/fmha/kernel/](../../../include/ck_tile/ops/fmha/kernel/). The packed FP16/BF16 kernels share the Dropout implementation in [block_dropout.hpp](../../../include/ck_tile/ops/fmha/block/block_dropout.hpp).
+- [generate.py](generate.py) uses [codegen/](codegen/) to generate kernel instances and dispatch code.
+- [tests/](tests/) contains HCU code generation and numerical regression tests. [script/](script/) contains shell test suites and known-failure lists.
+- [benchmarks/](benchmarks/) contains the benchmark drivers, scripts and performance reports for [FP16/BF16](benchmarks/FMHA_FP16_BF16_PERF.md) and [FP32/TF32](benchmarks/FMHA_FP32_TF32_PERF.md).
+
+## Build
+
+Run the commands in this README from the repository root in a DTK environment.
+For a fresh build, set `CK_GPU_TARGETS` for the [CMake wrapper](../../../script/cmake-ck-dev.sh).
+The default configuration uses receipt 3 for FP16/BF16 in both directions.
+
+```bash
+arch=gfx936  # or gfx938
+mkdir build && (
+  cd build && CK_GPU_TARGETS="$arch" bash ../script/cmake-ck-dev.sh ..
+) && cmake --build build --parallel 16 --target tile_example_fmha_fwd tile_example_fmha_bwd
 ```
-# 1. In the root of composable_kernel project, create the build directory.
-[~/composable_kernel] mkdir build && cd build
-# 2. In the build directory, run the CMake wrapper script to generate the build system files. Replace <arch> with the gfx architectures string.
-[~/composable_kernel/build] ../script/cmake-ck-dev.sh .. <arch> -G Ninja
-# 3. In the build directory, run the build system recipe.
-[~/composable_kernel/build] ninja tile_example_fmha_fwd
-```
-Running the build recipe will produce the executable `tile_example_fmha_fwd`.
 
-The executables reside in `bin` subdirectory of the build directory.
-
-This example provides recipes for `tile_example_fmha_fwd`, `tile_example_fmha_bwd`.
-
-> [!NOTE]
-> `cmake-ck-dev.sh` is a CMake wrapper.
->
-> The first argument is the path to composable_kernel sources.
->
-> The second argument is the gfx architectures string (e.g. "gfx950" or "gfx90a;gfx942").
->
-> The remaining arguments are optional and are passed through to CMake.
-> E.g. `-G Ninja` specifies ninja as the build system.
+The executables are in `build/bin/`. For an existing build, use the CMake
+commands in the relevant precision section to change the generated instances.
 
 ## Pure FP32 training on gfx936 and gfx938
 
@@ -49,13 +48,13 @@ cmake -S . -B build -DGPU_TARGETS="$arch" -DBUILD_EXAMPLE=ON \
 cmake --build build --target tile_example_fmha_fwd tile_example_fmha_bwd -j 16
 ```
 
-Run the examples and regression tests from the same directory:
+Run both examples and the regression tests from the repository root.
 
 ```bash
 build/bin/tile_example_fmha_fwd -prec=fp32 -b=1 -h=1 -s=37 -s_k=53 -d=64 -lse=1 -v=1 -kname=1
 build/bin/tile_example_fmha_bwd -prec=fp32 -b=1 -h=1 -s=37 -s_k=53 -d=64 -v=1 -kname=1
-python3 -B example_hcu/ck_tile/01_fmha/test_hcu_codegen.py
-python3 -B example_hcu/ck_tile/01_fmha/test_hcu_fp32.py build/bin --arch "$arch" --jobs 4
+python3 -B example_hcu/ck_tile/01_fmha/tests/test_hcu_codegen.py
+python3 -B example_hcu/ck_tile/01_fmha/tests/test_hcu_fp32.py build/bin --arch "$arch" --jobs 4
 ```
 
 This build supports head dimensions 1–256 for FWD (row-major V) and 1–128 for
@@ -66,7 +65,7 @@ and its gradient, ALiBi, dropout replay and sink. The cache APIs are separate.
 `-kname=1` prints the selected kernel. With `-v=1`, both examples should report `valid:y`.
 The FP32 examples compare against a CPU reference with `atol=rtol=1e-5` for
 O and LSE and `atol=rtol=1e-4` for gradients. See the
-[FP32 results](FMHA_FP32_TF32_PERF.md#fp32) for timings against PyTorch 2.14 Eager.
+[FP32 results](benchmarks/FMHA_FP32_TF32_PERF.md#fp32) for timings against PyTorch 2.14 Eager.
 
 ## TF32 training on gfx936 and gfx938
 
@@ -75,22 +74,22 @@ Only GEMM operands use TF32. Accumulation, softmax, exp, LSE and gradient
 reductions remain FP32.
 
 Run the [CMake commands above](#pure-fp32-training-on-gfx936-and-gfx938) with
-`receipt=810` for TF32 only or `receipt=812` for both FP32 and TF32. Then run:
+`receipt=810` for TF32 only or `receipt=812` for both FP32 and TF32. Run the following checks after rebuilding.
 
 ```bash
 build/bin/tile_example_fmha_fwd -prec=tf32 -b=1 -h=8 -s=512 -s_k=512 -d=128 -lse=1 -v=1 -kname=1
 build/bin/tile_example_fmha_bwd -prec=tf32 -b=1 -h=8 -s=512 -s_k=512 -d=128 -v=1 -kname=1
-python3 -B example_hcu/ck_tile/01_fmha/test_hcu_fp32.py build/bin --prec tf32 --arch "$arch" --jobs 4
+python3 -B example_hcu/ck_tile/01_fmha/tests/test_hcu_fp32.py build/bin --prec tf32 --arch "$arch" --jobs 4
 ```
 
 The standalone TF32 BWD example reconstructs O and LSE on the CPU using TF32
-GEMM operands. See the [accuracy checks](FMHA_FP32_TF32_PERF.md#accuracy) for
-both modes against strict FP32 Eager and the [TF32 results](FMHA_FP32_TF32_PERF.md#tf32)
+GEMM operands. See the [accuracy checks](benchmarks/FMHA_FP32_TF32_PERF.md#accuracy) for
+both modes against strict FP32 Eager and the [TF32 results](benchmarks/FMHA_FP32_TF32_PERF.md#tf32)
 for timings with TF32 enabled in PyTorch.
 
 For training, set `data_type` to `"fp32"` or `"tf32"` in both `fmha_fwd_traits`
 and `fmha_bwd_traits`. Pass the actual FWD outputs O and LSE (`-lse=1`) to BWD
-and allocate `launcher.workspace_size` bytes as in [benchmark_fp32.cpp](benchmark_fp32.cpp).
+and allocate `launcher.workspace_size` bytes as in [benchmark_fp32.cpp](benchmarks/benchmark_fp32.cpp).
 
 ## HCU extended forward validation
 
@@ -107,8 +106,8 @@ cmake -S . -B build \
   -DFMHA_FWD_RECEIPT=600 -DFMHA_FWD_OPT_DIM=64,128 \
   '-DFMHA_FWD_KERNEL_FILTER=*_psddv_nlogits_nbias_nmask_nlse_*,*_batch*_psdv_*@*_batch*_psskddv_*_nsink,*_psskddv*,*_pssk_*_nskip_*_nsink'
 cmake --build build --target tile_example_fmha_fwd -j 16
-python -B example_hcu/ck_tile/01_fmha/test_hcu_codegen.py
-python -B example_hcu/ck_tile/01_fmha/test_hcu_extended_fwd.py \
+python3 -B example_hcu/ck_tile/01_fmha/tests/test_hcu_codegen.py
+python3 -B example_hcu/ck_tile/01_fmha/tests/test_hcu_extended_fwd.py \
   build/bin/tile_example_fmha_fwd --output build/fmha_validation
 ```
 
@@ -125,7 +124,7 @@ backward or performance.
 
 For gfx936/gfx938, receipt 3 retains the load policy: `rand_val_ptr` must contain
 the bytes captured by FWD, with valid row, head and batch strides. Load does not
-consume seed/offset. Receipts 2, 4, 300, 600 and 700 use a separate replay policy
+consume seed/offset. Receipts 2, 4, 300, 400, 600 and 700 use a separate replay policy
 matching the 16x64 QK tiles of `qr_async`. They accept host values or device
 pointers for the same FWD seed/offset. Replay without random-value output accepts
 a null `rand_val_ptr` and zero strides. Receipt 600 also generates a replay
@@ -136,11 +135,39 @@ CK FWD; a seed from another attention implementation alone does not establish th
 same mask. No new argument field is needed. The generator keeps load and replay
 in separate receipts so their runtime trait predicates cannot overlap.
 
-The low-precision backward closure is fixed-length batch, FP16/BF16, head dimensions
-up to 128, no bias/dbias and non-deterministic gradients. Receipt 400 remains
-unsupported on these targets. gfx946 retains its previous load-only example
-configuration. The ordinary low-precision FWD path requires head dimensions divisible by
-8, while the padded BWD path supports dimensions 1 through 128.
+## FP16/BF16 on gfx936 and gfx938
+
+Receipt 3 builds both batch and packed Group (`-mode=1`)
+FP16/BF16 forward and backward. Receipt 400 selects Group backward only.
+Use head dimensions divisible by 8 up to 128 for both directions. Backward
+also handles dimension tails down to 1. Bias, dBias and deterministic backward
+are unavailable for these types. gfx946 retains its batch-only backward path.
+
+For packed backward, pass cumulative physical Q and KV offsets of length
+`batch + 1`, total storage lengths in `seqlen_q/k`, and the largest valid
+per-sample lengths in `max_seqlen_q/k`. Supply logical lengths for padded
+sequences. Reuse the corresponding forward O and LSE. For GQA, reduce dK and
+dV over query heads sharing the same KV head.
+
+For packed `[heads, total_tokens, D]` MHA with D=64 or 128 and no padding
+or bias, use `-lse=1` and `-mask=0` or `-mask=t`. Forward uses online
+softmax. Backward shares Q and dO tiles and accumulates dQ in the existing
+FP32 workspace. Other supported layouts and masks use the generic kernels.
+
+```bash
+build/bin/tile_example_fmha_bwd -prec=fp16 -mode=1 -b=2 -h=8 -s=65,127 -s_k=65,127 -d=64 -kname=1 -v=1
+build/bin/tile_example_fmha_bwd -prec=bf16 -mode=1 -b=2 -h=8 -s=65,127 -s_k=65,127 -d=128 -mask=t -kname=1 -v=1
+```
+
+For PyTorch integration on gfx936/gfx938, configure both directions with
+`-DFMHA_FWD_RECEIPT=4 -DFMHA_BWD_RECEIPT=4`. For dropout, pass the same
+probability, seed and offset to both calls. Set `is_store_randval=false`
+in the backward traits. The kernel reconstructs the mask from either host
+seed/offset values or device pointers, so `rand_val_ptr` can be null.
+
+```bash
+build/bin/tile_example_fmha_bwd -prec=bf16 -mode=1 -b=2 -h=8 -s=65,127 -s_k=65,127 -d=128 -mask=t -p_drop=0.22 -s_randval=0 -kname=1 -v=1
+```
 
 The launch API rejects a missing randval buffer for load/store policies, invalid
 strides, invalid Dropout probabilities and missing device seed/offset pointers
@@ -163,32 +190,48 @@ FP32 storage, with strides measured in FP32 elements. This variant lets a GQA
 caller sum query-head groups in FP32 before converting the final gradients to
 BF16. The existing `bf16` key retains BF16 dK/dV storage.
 
-Run the causal, padding, empty-row and GQA regressions after building both native
-examples with the default receipt 3:
+Use [test_hcu_fmha.py](tests/test_hcu_fmha.py) with the option matching the build.
+Receipt 3 uses `--full` for fixed-length tests and `--varlen` for packed cases
+including padding, empty rows and GQA. Receipt 4 uses `--receipt4` for packed
+forward, backward and Dropout replay.
 
 ```bash
-python -B example_hcu/ck_tile/01_fmha/test_hcu_codegen.py
-python -B example_hcu/ck_tile/01_fmha/test_hcu_fmha.py \
+python3 -B example_hcu/ck_tile/01_fmha/tests/test_hcu_codegen.py
+python3 -B example_hcu/ck_tile/01_fmha/tests/test_hcu_fmha.py \
   --fwd build/bin/tile_example_fmha_fwd \
   --bwd build/bin/tile_example_fmha_bwd \
-  --output build/fmha_regression --full
+  --output build/fmha_regression --varlen
 ```
 
-## kernel
-The kernel template is `fmha_fwd_kernel.hpp`, this is the grid-wise op in old ck_tile's terminology. We put it here purposely, to demonstrate one can construct a kernel by using various internal component from ck_tile. We may still have an implementation under ck_tile's include path (in the future) for the kernel template.
+See the [FP16/BF16 performance report](benchmarks/FMHA_FP16_BF16_PERF.md#reproduce)
+for the receipt 4 build, regression and Torch 2.14 Eager benchmark commands.
 
-There are 2 template parameters for this kernel template.
-* `FmhaPipeline` is one of the block_tile_pipeline(under `include/ck_tile/tile_program/block_tile_pipeline`) which is a performance critical component. Indeed, we did a lot of optimization and trials to optimize the pipeline and may still workout more performance pipeline and update into that folder. People only need to replace this pipeline type and would be able to enjoy the benefit of different performant implementations (stay tuned for updated pipeline(s)).
-* `EpiloguePipeline` will modify and store out the result in the last phase. People usually will do lot of post-fusion at this stage, so we also abstract this concept. Currently we didn't do much thing at the epilogue stage but leave the room for future possible support.
+## Kernel
 
-## codegen
-To speed up compile time, we instantiate the kernels into separate file. In this way we can benefit from parallel building from CMake/Make system. This is achieved by `generate.py` script. Besides, you can look into this script to learn how to instantiate a kernel instance step by step, which is described in `FMHA_FWD_KERNEL_BODY` variable.
+The library defines [FmhaFwdKernel](../../../include/ck_tile/ops/fmha/kernel/fmha_fwd_kernel.hpp)
+and the [backward kernels](../../../include/ck_tile/ops/fmha/kernel/fmha_bwd_kernel.hpp).
+The forward template combines a [tile partitioner](../../../include/ck_tile/ops/fmha/kernel/fmha_fwd_tile_partitioner.hpp),
+an [FMHA pipeline](../../../include/ck_tile/ops/fmha/pipeline/) and an
+[epilogue](../../../include/ck_tile/ops/epilogue/) that writes the output.
 
-## executable
-`tile_example_fmha_fwd` is the example executable, implemented in `fmha_fwd.cpp`. You can type `./bin/tile_example_fmha_fwd -?` to list all the arguments. Below is an example of the output (may subject to change)
-```
+## Codegen
+
+[CMakeLists.txt](CMakeLists.txt) invokes [generate.py](generate.py) to list and
+write C++ sources under `build/example_hcu/ck_tile/01_fmha/` for the build above.
+The forward template `FMHA_FWD_KERNEL_BODY_TEMPLATE` is in
+[codegen/ops/fmha_fwd.py](codegen/ops/fmha_fwd.py). The backward templates are in
+[codegen/ops/fmha_bwd.py](codegen/ops/fmha_bwd.py).
+
+## Executable
+
+The entry points are [example_fmha_fwd.cpp](example_fmha_fwd.cpp) and
+[example_fmha_bwd.cpp](example_fmha_bwd.cpp). Use `build/bin/tile_example_fmha_fwd -?`
+or `build/bin/tile_example_fmha_bwd -?` to list the current options.
+The following excerpt covers common forward arguments.
+
+```text
 args:
-          -v    weather do CPU validation or not (default:1)
+          -v    0:no validation, 1:CPU validation, 2:GPU validation (experimental) (default:1)
        -mode    kernel mode. 0:batch, 1:group (default:0)
           -b    batch size (default:2)
           -h    num of head, for q (default:8)
@@ -219,7 +262,7 @@ args:
        -bias    n or 0, no bias (default:n)
                 e(lementwise) or 1, elementwise bias with 1*1*s*s. e:1, 1*h*s*s. e:2, b*h*s*s
                 a(libi) or 2, alibi with 1*h. a:1, b*h
-       -prec    data type. fp32/fp16/bf16/fp8/fp8bf16/fp8fp32/mxfp8/mxfp4 (default:fp16)
+       -prec    precision: fp32/tf32/fp16/bf16/fp8/fp8bf16/fp8fp32 (default:fp16)
        -mask    0: no mask, 1: top-left(same as 't'), 2:bottom-right(same as 'b') (default:0)
                 't', top-left causal mask, 'b', bottom-r causal mask
                 't:l,r', top-left sliding window attn(swa) with FA style left right size
@@ -233,7 +276,8 @@ args:
        -init    init method. ui, uniform random int, ni, normalized random int (default:uf)
                 uf, uniform random float, nf, normalized random float, tf, trig float, uf:q, quantization
        -seed    random seed used for initializing input tensors. 0 for non-deterministic seed (default:11939)
-  -drop_seed    seed for random number generator (default:1)
+     -p_drop    probability of dropout (default:0)
+  -drop_seed    seed for dropout random number generator (default:1)
 -drop_offset    offset for random number generator (default:0)
  -drop_prefs    seed and offset values are present on GPU; 0 - host, 1 - device/GPU (default:0)
  -num_splits    number of splits for key/value. 0 to determine actual number by heuristic (default:1)
@@ -246,20 +290,23 @@ args:
 -kv_eff_lens    Batch-mode only: per-batch effective seqlen for KV (exclude PAD) (default:"")
                 Comma-separated list of length 'b'. If empty, no override
 ```
-Example 1: `./bin/tile_example_fmha_fwd -b=1 -h=16 -s=16384 -d=128` will run a fmha case with batch=1, nhead=16, sequence length=16384, hdim=128, fp16 case.
-Example 2: `./bin/tile_example_fmha_fwd -b=1 -h=8 -s=16384 -d=64 -drop_prefs=1 -drop_seed=10 -drop_offset=1234` will run a fmha case with
-  batch=1, nhead=8, sequence length=16384, hdim=64, drop_seed=0 (in GPU memory), drop_offset=1234 (in GPU memory) fp16 case
+Example 1: `build/bin/tile_example_fmha_fwd -b=1 -h=16 -s=16384 -d=128` will run a fmha case with batch=1, nhead=16, sequence length=16384, hdim=128, fp16 case.
+Example 2: `build/bin/tile_example_fmha_fwd -b=1 -h=8 -s=16384 -d=64 -p_drop=0.1 -drop_prefs=1 -drop_seed=10 -drop_offset=1234` will run a fmha case with
+  batch=1, nhead=8, sequence length=16384, hdim=64, p_drop=0.1, drop_seed=10 (in GPU memory), drop_offset=1234 (in GPU memory) fp16 case
 
 ## Padding Examples
-Example 3 (Group mode with padding): `./bin/tile_example_fmha_fwd -mode=1 -b=2 -h=8 -s=1024,2048 -s_k=1024,2048 -s_qpad=1536,3072 -s_kpad=1536,3072 -d=128` will run group mode with 2 batches having different sequence lengths (1024, 2048) but physically padded to (1536, 3072) respectively.
+Example 3 (Group mode with padding): `build/bin/tile_example_fmha_fwd -mode=1 -b=2 -h=8 -s=1024,2048 -s_k=1024,2048 -s_qpad=1536,3072 -s_kpad=1536,3072 -d=128` will run group mode with 2 batches having different sequence lengths (1024, 2048) but physically padded to (1536, 3072) respectively.
 
-Example 4 (Batch mode with effective lengths): `./bin/tile_example_fmha_fwd -mode=0 -b=2 -h=8 -s=2048 -s_k=2048 -d=128 -q_eff_lens=1024,1536 -kv_eff_lens=1024,1536` will run batch mode where all batches use 2048 as physical sequence length but have effective lengths of (1024, 1536) for Q and KV respectively.
+Example 4 (Batch mode with effective lengths): `build/bin/tile_example_fmha_fwd -mode=0 -b=2 -h=8 -s=2048 -s_k=2048 -d=128 -q_eff_lens=1024,1536 -kv_eff_lens=1024,1536` will run batch mode where all batches use 2048 as physical sequence length but have effective lengths of (1024, 1536) for Q and KV respectively.
 
 ## support features
 Currently we are still in rapid development stage, so more features/optimizations will be coming soon.
 
 ### hdim
-Currently we support `32/64/128/256` hdim for `fp16`/`bf16`, within which `64`/`128` is better optimized. hdim should be multiple of 8, while seqlen_s can be arbitrary. For hdim be arbitrary number, it can be support through padding kernel of `qr` pipeline (we didn't generate this in generate.py by default)
+
+The default HCU build generates FP16/BF16 instances for head-dimension buckets
+64 and 128. See [FP16/BF16](#fp16bf16-on-gfx936-and-gfx938) and
+[FP32](#pure-fp32-training-on-gfx936-and-gfx938) for supported dimensions.
 
 ### group/batch mode
 Currently we support both `batch mode` and `group mode` (or `varlen`, in FA's term), by setting `-mode` = `0` or `1`. In `group mode` different kind of attention mask is also supported(see below)
@@ -268,7 +315,7 @@ Currently we support both `batch mode` and `group mode` (or `varlen`, in FA's te
 By setting `-h`(nhead for q) and `-h_k`(nhead for k/v) with different number, you can achieve MQA/GQA. Please pay attention that `h % h_K == 0` when you set different numbers.
 
 ### input/output permute, and `b*s*3*h*d`
-If you look at the kernel argument inside `fmha_fwd_kernel.hpp`, we support providing arbitrary stride for seqlen(stride_q/k/v), nhead, batch of q/k/v matrix, hence it is very flexible to support `b*h*s*d` or `b*s*h*d` input/output permute. The `-iperm=0/1`, `-operm=0/1` is a convenient way to achieve this through the executable. We didn't provide a command-line arg to test `b*s*3*h*d` layout which is by default used by torch/FA, but it's trivial to achieve this if one set the proper `stride_q/k/v` value as `3*h*d`.
+In [fmha_fwd_kernel.hpp](../../../include/ck_tile/ops/fmha/kernel/fmha_fwd_kernel.hpp), we support providing arbitrary stride for seqlen(stride_q/k/v), nhead, batch of q/k/v matrix, hence it is very flexible to support `b*h*s*d` or `b*s*h*d` input/output permute. The `-iperm=0/1`, `-operm=0/1` is a convenient way to achieve this through the executable. We didn't provide a command-line arg to test `b*s*3*h*d` layout which is by default used by torch/FA, but it's trivial to achieve this if one set the proper `stride_q/k/v` value as `3*h*d`.
 
 ### attention bias
 Attention bias is supported with the layout of `1*1*s*s`(similiar to input/output, different layout can be supported by changing the stride value for bias, or even extend to `b*h*s*s`) and bias value in float number.
@@ -300,7 +347,7 @@ Since FA/xformer style with window_size_left/right is more popular, we accept wi
 Note FA use bottom-right by default to express swa case, here we require you explicitly specify top-left/bottom-right.
 
 ### dropout
-TBD
+Set `-p_drop` to enable Dropout. See [HCU backward Dropout](#hcu-backward-dropout) for the load and replay policies.
 
 ### sequence padding and variable length support
 We support sequence padding and variable-length processing in both batch and group modes fmha forward to handle real-world scenarios where sequences have different lengths.

@@ -650,7 +650,12 @@ struct BlockFmhaPipelineQRKSVSAsync
             }
 
             auto p = [&]() {
-                if constexpr(std::is_same_v<PDataType, fp16_t>)
+                // Packed backward uses O in dot(dO, O). Avoid biasing this
+                // reduction with a round-toward-zero conversion of P.
+                if constexpr(kIsGroupMode && std::is_same_v<PDataType, fp16_t>)
+                    return cast_tile<PDataType, false>(
+                        tile_elementwise_in(p_compute_element_func, p_compute));
+                else if constexpr(std::is_same_v<PDataType, fp16_t>)
                     return impl::cast_tile_pk_fp16_fp32<PDataType>(
                         tile_elementwise_in(p_compute_element_func, p_compute));
                 else

@@ -4,8 +4,9 @@
 """Check gfx936/gfx938 training kernels with CPU references.
 
 TF32 forward is compared to strict FP32. The standalone backward example
-uses CPU TF32 GEMM operands to reconstruct matching forward statistics;
-benchmark_fp32.py checks device forward + backward against strict FP32.
+uses CPU TF32 GEMM operands to reconstruct matching forward statistics.
+For the device pair, run example_hcu/ck_tile/01_fmha/benchmarks/benchmark_fp32.py
+from the repository root to compare against strict FP32.
 """
 
 import argparse

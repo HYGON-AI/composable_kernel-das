@@ -275,7 +275,7 @@ FMHA_FWD_API_PER_HDIM_CASE = """{F_if}(t.hdim_q <= {F_hdim} && t.hdim_v <= {F_hd
 FMHA_FWD_API_INNER_DISPATCH = """{F_if}((t.is_group_mode == {F_mode}) && (t.is_v_rowmajor == {F_vlayout}) && (t.has_logits_soft_cap == {F_logits}) && ({F_mask_check}) && (t.bias_type == {F_bias_check}) && (t.has_lse == {F_lse})  && (t.has_dropout == {F_dropout}) && (t.qscale_type == {F_qscale_check}) && (t.skip_min_seqlen_q == {F_skip}) &&(t.has_sink == {F_sink}) &&
         ({F_scheck}) && ({F_seqtune}) && ({F_skcheck}) && ({F_dcheck}) && ({F_dvcheck}) && ({F_constraint})) {{
     using trait_ = fmha_fwd_traits_<{F_hdim}, {F_dtype}, {F_mode}, {F_bm0}, {F_bn0}, {F_bk0}, {F_bn1}, {F_bk1}, {F_bk0max}, {F_vlayout}, {F_pipeline_enum}, {F_logits}, {F_mask}, {F_bias}, {F_lse}, {F_dropout}, {F_qscale}, {F_spad}, {F_skpad}, {F_dpad}, {F_dvpad}, {F_trload}, {F_skip}, {F_sink}>;
-    return {F_launcher}<trait_, {F_arch.tag}>(s, a);
+    return {F_launch_call};
 }}
 """
 
@@ -324,6 +324,7 @@ class FmhaFwdApiTrait:
     sink: str
     constraint: CppConstraint
     hdim_v_: str = ""  # problem V head_dim; falls back to bn1 in register_traits if empty
+    replay_dropout: bool = False
 
     def use_online_fp32(self) -> bool:
         return (
@@ -333,6 +334,33 @@ class FmhaFwdApiTrait:
             and self.bias == "no" and self.dropout == "f" and self.sink == "f"
             and self.logits == "f" and self.qscale == "no" and self.skip == "f"
         )
+
+    def use_packed_half(self) -> bool:
+        return (
+            self.arch.name in ("gfx936", "gfx938") and self.dtype in ("fp16", "bf16")
+            and int(self.hdim) in (64, 128)
+            and self.mode == "group" and self.vlayout == "row" and self.lse == "t"
+            and self.bias == "no" and self.sink == "f"
+            and (self.dropout == "f" or self.replay_dropout)
+            and self.logits == "f" and self.qscale == "no" and self.skip == "f"
+        )
+
+    @property
+    def launcher(self) -> str:
+        if self.use_online_fp32():
+            return "ck_tile::fmha_fp32::forward"
+        if self.use_packed_half():
+            return "ck_tile::fmha_half::dispatch_forward"
+        return "fmha_fwd_"
+
+    def launch_call(self) -> str:
+        # Keep the example's type tags and fallback outside the library kernels.
+        fallback = f"fmha_fwd_<trait_, {self.arch.tag}>"
+        launcher = self.launcher
+        if launcher == "fmha_fwd_":
+            return f"{fallback}(s, a)"
+        mode = "true" if self.dtype in ("tf32", "bf16") else "false"
+        return f"{launcher}<trait_, {self.arch.tag}, {mode}>(s, a, {fallback})"
 
     @property
     def name(self) -> str:
@@ -472,6 +500,7 @@ class FmhaFwdPipeline:
     F_trload: str  # true/false
     F_sink: str  # true/false
     F_constraint: CppConstraint = field(default_factory=lambda: CppConstraint())
+    F_replay_dropout: bool = False
 
     @property
     def name(self) -> str:
@@ -620,8 +649,7 @@ class FmhaFwdApiPool:
                     ):
                         inners += FMHA_FWD_API_INNER_DISPATCH.format(
                             F_if=if_(i_trait),
-                            F_launcher="fmha_fp32::forward" if trait.use_online_fp32() else "fmha_fwd_",
-                            F_arch=arch,
+                            F_launch_call=trait.launch_call(),
                             F_mode=MODE_MAP[trait.mode],
                             F_vlayout=LAYOUT_MAP[trait.vlayout],
                             F_pipeline_enum=PIPELINE_ENUM_MAP[trait.pipeline_tag],
@@ -830,6 +858,7 @@ class FmhaFwdKernel:
             bias=self.F_pipeline.F_bias,
             lse=self.F_pipeline.F_lse,
             dropout=self.F_pipeline.F_dropout,
+            replay_dropout=self.F_pipeline.F_replay_dropout,
             qscale=self.F_pipeline.F_qscale,
             spad=self.F_pipeline.F_spad,
             skpad=self.F_pipeline.F_skpad,
@@ -1340,6 +1369,9 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
                 "f",
                 "f",
                 "f",
+                # The PyTorch backward kernel reconstructs the mask from Philox.
+                # Other receipts may require FWD to save the random bytes.
+                F_replay_dropout=receipt == 4 and drop == "t",
             )
             for skpad in ("f", "t")
             for drop in ("f", "t")
@@ -1863,8 +1895,10 @@ def write_fwd_api(
     content = "".join(
         [
             FMHA_FWD_API_HEADER,
-            '#include "fmha_fwd_fp32_online.hpp"\n'
+            '#include "ck_tile/ops/fmha/kernel/fmha_fwd_fp32_online.hpp"\n'
             if api_pool.get_num_traits(FmhaFwdApiTrait.use_online_fp32) else "",
+            '#include "ck_tile/ops/fmha/kernel/fmha_fwd_half_online.hpp"\n'
+            if api_pool.get_num_traits(FmhaFwdApiTrait.use_packed_half) else "",
             api_pool.render("fmha_fwd_v2", filter_fn=accept_only_v2),
             api_pool.render("fmha_fwd_v3", filter_fn=accept_only_v3),
             FMHA_FWD_API_FOOTER,

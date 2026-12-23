@@ -188,9 +188,19 @@ bwd_result fmha_bwd_run(mode_enum mode,
         uint8_t(std::floor(p_undrop * std::numeric_limits<uint8_t>::max()));
     float rp_undrop = 1.0 / p_undrop;
 
-    // Replay can be checked against the CPU gradients without materializing the mask.
-    const bool s_randval = p_drop > 0.0f && do_validation && (!is_fp32 || store_randval);
-    const bool need_randval = is_fp32 ? s_randval : p_drop > 0.0f;
+    const auto arch = ck_tile::get_hcu_target_enum();
+    const bool hcu_half = !is_fp32 && (arch == ck_tile::hcu_target_enum::gfx936 ||
+                                       arch == ck_tile::hcu_target_enum::gfx938);
+    // Receipt 3 consumes random bytes even when validation is disabled. Receipt 4
+    // reconstructs them from seed/offset and has no randval input or output.
+#if defined(CK_TILE_FMHA_BWD_RECEIPT) && CK_TILE_FMHA_BWD_RECEIPT == 4
+    const bool replay_half = hcu_half;
+#else
+    const bool replay_half = false;
+#endif
+    const bool load_randval = p_drop > 0.0f && !is_fp32 && !replay_half;
+    const bool s_randval    = p_drop > 0.0f && do_validation && store_randval && !replay_half;
+    const bool need_randval = s_randval || load_randval;
 
     const auto seqstart_q_host =
         (use_qpadding ? to_seqstarts(seqlen_qpads) : to_seqstarts(seqlen_qs));
@@ -418,8 +428,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
         }
     }
 
-    // FP32 replays Philox in the kernel. Only load-based kernels take a random input.
-    if(!is_fp32 && p_drop > 0.0f)
+    if(load_randval && mode == mode_enum::batch)
     {
         randval_host.ForEach([&](auto& self, const auto& idx) {
             self(idx) = static_cast<RandValOutputDataType>(
@@ -513,7 +522,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
     bias_buf.ToDevice(bias_host.data());
     do_buf.ToDevice(do_host.data());
     
-    if(!is_fp32 && p_drop > 0.0f)
+    if(load_randval && mode == mode_enum::batch)
     {
         randval_buf.ToDevice(randval_host.data());
     }
@@ -704,8 +713,8 @@ bwd_result fmha_bwd_run(mode_enum mode,
     // This standalone runner supplies CPU O/LSE to backward. Recomputing QK in TF32
     // with an FP32 QK normalizer would give inconsistent probabilities. Mirror the
     // gfx936/gfx938 MMAC input truncation for GEMMs only; in particular dO dot O
-    // is an FP32 reduction. benchmark_fp32.py checks the real device FWD+BWD pair
-    // against a separate, strict FP32 reference.
+    // is an FP32 reduction. benchmarks/benchmark_fp32.py checks the device FWD+BWD
+    // pair against a separate, strict FP32 reference.
     const auto gemm_input = [use_tf32](auto x) {
         if constexpr(std::is_same_v<decltype(x), float>)
         {
@@ -936,8 +945,19 @@ bwd_result fmha_bwd_run(mode_enum mode,
             if(p_drop > 0)
             {
                 auto p_dropped_hp_host_ref = p_hp_host_ref;
-                ck_tile::reference_batched_dropout_randval<is_fp32>(
-                    randval_host_ref, wb, drop_seed, drop_offset);
+                if(replay_half || is_fp32)
+                    ck_tile::reference_batched_dropout_randval<true>(
+                        randval_host_ref, wb, drop_seed, drop_offset,
+                        replay_half && arch == ck_tile::hcu_target_enum::gfx938);
+                else
+                    ck_tile::reference_batched_dropout_randval<false>(
+                        randval_host_ref, wb, drop_seed, drop_offset);
+                // Receipt 3 loads random bytes from packed rows. Generate them
+                // with the logical batch and row, then store at the physical offset.
+                if(load_randval && mode == mode_enum::group)
+                    randval_host_ref.ForEach([&](auto& self, const auto& idx) {
+                        randval_host(b, idx[0], query_offset + idx[1], idx[2]) = self(idx);
+                    });
                 ck_tile::reference_batched_dropout(
                     p_dropped_hp_host_ref, randval_host_ref, p_undrop_in_uint8_t, 1.f);
                 p_lp_host_ref = p_dropped_hp_host_ref.template CopyAsType<GemmDataType>();
@@ -982,11 +1002,13 @@ bwd_result fmha_bwd_run(mode_enum mode,
 
         o_buf.ToDevice(o_host.data());
         lse_buf.ToDevice(lse_host.data());
+        if(load_randval && mode == mode_enum::group)
+            randval_buf.ToDevice(randval_host.data());
     };
 
-    // FP32 consumes O and LSE even when validation is disabled. Keep CPU forward and
+    // FP32 and packed kernels consume O and LSE even without validation. Keep CPU forward and
     // transfers outside the timed region and reuse the reference for gradient checks.
-    if constexpr(is_fp32)
+    if(is_fp32 || mode == mode_enum::group)
     {
         prepare_forward();
     }
@@ -1018,7 +1040,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
     }
     else
     {
-        if constexpr(!is_fp32)
+        if(!is_fp32 && mode != mode_enum::group)
         {
             prepare_forward();
         }
@@ -1105,8 +1127,12 @@ bwd_result fmha_bwd_run(mode_enum mode,
 
         // Track the index into reference vectors (may differ from wb if batches were skipped)
         ck_tile::index_t ref_idx = 0;
-        const auto [rtol, atol]  = use_tf32 ? ck_tile::make_tuple(1e-3, 1e-3)
-                                           : get_elimit<DataTypeConfig>(hdim_q, hdim_v);
+        const bool half_group = hcu_half && mode == mode_enum::group;
+        const auto [rtol, atol] = use_tf32 ? ck_tile::make_tuple(1e-3, 1e-3)
+                                          : get_elimit<DataTypeConfig>(hdim_q, hdim_v);
+        constexpr double half_tol = std::is_same_v<DataTypeConfig, FmhaBwdBf16> ? 3e-2 : 5e-3;
+        const double grad_rtol = half_group ? half_tol : rtol;
+        const double grad_atol = half_group ? half_tol : atol;
         std::array<double, 5> max_abs_error{};
 
         // validation sink accumulator: global over batch, shape [nhead]
@@ -1134,14 +1160,15 @@ bwd_result fmha_bwd_run(mode_enum mode,
 
             if(real_seqlen_q == 0 || real_seqlen_k == 0)
             {
-                if constexpr(is_fp32)
+                if(is_fp32 || mode == mode_enum::group)
                 {
                     // The nonempty side must be written even with no attention pairs.
                     auto zero = [&](const auto& tensor, int start, int rows, int dim) {
                         for(int h = 0; h < nhead; ++h)
                             for(int r = start; r < start + rows; ++r)
                                 for(int d = 0; d < dim; ++d)
-                                    if((i_perm ? tensor(b, h, r, d) : tensor(b, r, h, d)) != 0.f)
+                                    if(ck_tile::type_convert<float>(
+                                           i_perm ? tensor(b, h, r, d) : tensor(b, r, h, d)) != 0.f)
                                         return false;
                         return true;
                     };
@@ -1515,7 +1542,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
                 continue;
             }
 
-            if constexpr(is_fp32)
+            if(is_fp32 || half_group)
             {
                 auto update_max_error = [](double& maximum, const auto& result, const auto& ref) {
                     if(result.size() != ref.size())
@@ -1525,8 +1552,8 @@ bwd_result fmha_bwd_run(mode_enum mode,
                     }
                     for(std::size_t i = 0; i < ref.size(); ++i)
                     {
-                        const double actual   = result.data()[i];
-                        const double expected = ref.data()[i];
+                        const double actual   = ck_tile::type_convert<float>(result.data()[i]);
+                        const double expected = ck_tile::type_convert<float>(ref.data()[i]);
                         if(!std::isfinite(actual) || !std::isfinite(expected))
                         {
                             maximum = std::numeric_limits<double>::infinity();
@@ -1545,18 +1572,18 @@ bwd_result fmha_bwd_run(mode_enum mode,
             bool dq_cur_pass  = ck_tile::check_err(dq_host_result,
                                                   dq_host_ref,
                                                   std::string("Error: QGrad Incorrect results!"),
-                                                  rtol,
-                                                  atol);
+                                                  grad_rtol,
+                                                  grad_atol);
             bool dk_cur_pass  = ck_tile::check_err(dk_host_result,
                                                   dk_host_ref,
                                                   std::string("Error: KGrad Incorrect results!"),
-                                                  rtol,
-                                                  atol);
+                                                  grad_rtol,
+                                                  grad_atol);
             bool dv_cur_pass  = ck_tile::check_err(dv_host_result,
                                                   dv_host_ref,
                                                   std::string("Error: VGrad Incorrect results!"),
-                                                  rtol,
-                                                  atol);
+                                                  grad_rtol,
+                                                  grad_atol);
 
             bool dbias_cur_pass = true;
             if(use_dbias)
@@ -1611,14 +1638,14 @@ bwd_result fmha_bwd_run(mode_enum mode,
             }
         }
 
-        if constexpr(is_fp32)
+        if(is_fp32 || half_group)
         {
             if(debug_dump_mode == 0 && ref_idx > 0)
             {
                 std::ostringstream stats;
                 if(use_tf32)
                     stats << ", reference=cpu_tf32_gemm";
-                stats << std::scientific << ", rtol=" << rtol << ", atol=" << atol
+                stats << std::scientific << ", rtol=" << grad_rtol << ", atol=" << grad_atol
                       << ", dq_max_abs_error=" << max_abs_error[0]
                       << ", dk_max_abs_error=" << max_abs_error[1]
                       << ", dv_max_abs_error=" << max_abs_error[2];

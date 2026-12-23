@@ -484,6 +484,7 @@ class KernelComponentFactoryBase:
         dpad: int,
         dvpad: int,
         deterministic: str,
+        receipt: int = 0,
     ) -> bool:
         return dropout == "no" or dropout.startswith("dropout_wg")
 
@@ -580,22 +581,27 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
         dpad: int,
         dvpad: int,
         deterministic: str,
+        receipt: int = 0,
     ) -> bool:
         if dtype == "fp32":
             return (cls.arch.name in HCU_FP32_TARGETS and tr_load == "f" and dpad == dvpad
                     and spad1d == "t" and dpad in (0, 1))
-        #   在最小 batch/no-pad/no-dropout 闭包基础上放开
+        # Packed sequences require padded 1D kernels even when the total is aligned.
+        group = (mode == "group" and cls.arch.name in ("gfx936", "gfx938")
+                 and dtype in ("fp16", "bf16") and spad1d == "t")
         #   - mask: s_no / s_mask（simplified mask，含 causal top-left/bottom-right）
         #   - dropout: receipt 3 从 FWD randval 缓冲读取，集成 receipt 重放 seed/offset。
         #   - spad1d: f / t，t 覆盖 seqlen_q % 64 != 0（dot_do_o/convert_dq 1D kernel）
         #   - dpad/dvpad: (0,0)/(8,8)/(1,1)，与 FWD 一致覆盖 head_dim <= 128
         #     （8: %8 对齐快速档；1: 任意 head_dim）
-        # 仍保持：batch 模式、无 bias/dbias、非确定性、tr_load=f。
+        # 仍保持：无 bias/dbias、非确定性、tr_load=f。
         return (
             dtype in ["fp16", "bf16", "bf16_fp32kv"]
             and tr_load == "f"
-            and mode == "batch"
-            and mask in ["s_no", "s_mask"]
+            and (mode == "batch" or group)
+            # Match the two mask variants emitted by HCU PyTorch group FWD.
+            and (mask in ("s_no", "s_mask") or
+                 (group and receipt == 4 and mask in ("no", "causal")))
             and bias == "no"
             and dbias == "f"
             and dropout in ["no", "dropout_ld", "dropout_ld_storerandval",
@@ -1303,6 +1309,7 @@ def get_bwd_blobs(
                 dpad,
                 dvpad,
                 deterministic,
+                receipt=receipt,
             ):
                 continue
             t = FmhaBwdApiTrait(

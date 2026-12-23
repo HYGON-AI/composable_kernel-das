@@ -13,8 +13,9 @@
 #include "ck_tile/ops/epilogue.hpp"
 #include "mask.hpp"
 #include "bias.hpp"
-#include "fmha_bwd_fp32_short.hpp"
-#include "fmha_bwd_fp32_long.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_bwd_fp32_short.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_bwd_fp32_long.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_bwd_half.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -23,6 +24,9 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+
+namespace fmha_fp32 = ck_tile::fmha_fp32;
+namespace fmha_half = ck_tile::fmha_half;
 
 struct FmhaBwdFp32
 {
@@ -547,6 +551,8 @@ template <ck_tile::index_t HDim_,
 struct fmha_bwd_dq_dk_dv_traits_
 {
     using FmhaDropout = FmhaDropout_;
+    static constexpr bool kIsDeterministic = kIsDeterministic_;
+    static constexpr bool kHasBiasGrad = kHasBiasGrad_;
     static constexpr auto BiasEnum = BiasEnum_;
     static constexpr bool kIsGroupMode = kIsGroupMode_;
 };
@@ -658,14 +664,17 @@ float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budg
     {
         if(a.d_sink_ptr && !a.sink_ptr)
             return -1;
+    }
 #if !defined(CK_TILE_FMHA_BWD_FP32_DEBUG_DUMP)
+    if constexpr(T1::kIsGroupMode || std::is_base_of_v<FmhaBwdFp32, typename T0::DataType>)
+    {
         if(a.debug_dump_mode != 0)
         {
-            std::cerr << "Enable FMHA_BWD_FP32_DEBUG_DUMP to inspect intermediate FP32 tensors\n";
+            std::cerr << "Enable FMHA_BWD_FP32_DEBUG_DUMP to inspect FP32 or group tensors\n";
             return -1;
         }
-#endif
     }
+#endif
     if(!(a.p_drop >= 0 && a.p_drop < 1) || Dropout::IsDropout != (a.p_drop > 0))
     {
         std::cerr << "fmha_bwd: dropout probability does not match the selected policy\n";
@@ -705,6 +714,46 @@ float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budg
         };
         using Gfx936 = std::integral_constant<ck_tile::hcu_target_enum, ck_tile::hcu_target_enum::gfx936>;
         using Gfx938 = std::integral_constant<ck_tile::hcu_target_enum, ck_tile::hcu_target_enum::gfx938>;
+        if constexpr((std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>) &&
+                     (std::is_same_v<typename T0::DataType, FmhaBwdFp16> ||
+                      std::is_same_v<typename T0::DataType, FmhaBwdBf16>) &&
+                     (T0::HDim == 64 || T0::HDim == 128) && T1::kIsGroupMode &&
+                     T1::BiasEnum == ck_tile::BlockAttentionBiasEnum::NO_BIAS &&
+                     (!Dropout::IsDropout ||
+                      std::is_same_v<Dropout, ck_tile::BlockDropoutBwdReplayHcu<false>>) &&
+                     !T1::kHasBiasGrad && !T1::kIsDeterministic)
+        {
+            constexpr int D     = T0::HDim;
+            constexpr bool bf16 = std::is_same_v<typename T0::DataType, FmhaBwdBf16>;
+            const bool causal   = a.mask_type == static_cast<int>(mask_enum::mask_top_left) &&
+                                a.window_size_left < 0 && a.window_size_right == 0;
+            // Keep byte offsets within the signed 32-bit dQ atomic range.
+            const auto qh = int64_t(a.seqlen_q) * D;
+            const auto kh = int64_t(a.seqlen_k) * D;
+            if((causal || a.mask_type == static_cast<int>(mask_enum::no_mask)) &&
+               a.hdim_q == D && a.hdim_v == D && a.nhead_q == a.nhead_k &&
+               a.seqlen_q > 0 && a.seqlen_k > 0 && a.max_seqlen_k > 0 &&
+               qh <= INT32_MAX / static_cast<int>(sizeof(float)) &&
+               a.seqstart_q_ptr && a.seqstart_k_ptr && !a.cu_seqlen_q_ptr &&
+               !a.cu_seqlen_k_ptr && !a.seqlen_q_ptr && !a.seqlen_k_ptr &&
+               !a.sink_ptr && !a.d_sink_ptr && !a.debug_dump_mode && a.workspace_ptr &&
+               a.lse_ptr && a.d_ptr && a.stride_q == D && a.stride_k == D && a.stride_v == D &&
+               a.stride_do == D && a.stride_o == D && a.stride_dq == D && a.stride_dk == D &&
+               a.stride_dv == D && a.nhead_stride_lsed == a.seqlen_q &&
+               a.nhead_stride_q == qh && a.nhead_stride_do == qh && a.nhead_stride_o == qh &&
+               a.nhead_stride_dq == qh && a.nhead_stride_k == kh && a.nhead_stride_v == kh &&
+               a.nhead_stride_dk == kh && a.nhead_stride_dv == kh)
+            {
+                using Kernel = fmha_half::PackedBackward<D, bf16, Dropout::IsDropout>;
+                if(s.log_level_ > 0)
+                    std::cout << ", fmha_bwd_d" << D << (bf16 ? "_bf16" : "_fp16")
+                              << "_group_fused_b64x16" << (Dropout::IsDropout ? "_replay" : "")
+                              << std::flush;
+                if(causal)
+                    return Kernel::template launch<Arch, true>(s, a);
+                return Kernel::template launch<Arch, false>(s, a);
+            }
+        }
         if constexpr((std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>) &&
                      std::is_base_of_v<FmhaBwdFp32, typename T0::DataType> &&
                      (T0::HDim == 64 || T0::HDim == 128) && !T1::kIsGroupMode &&
@@ -789,10 +838,12 @@ float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budg
             std::cout << ", " << fmha_bwd_dot_do_o_get_name_<T0, Arch>() << "@"
                       << fmha_bwd_convert_dq_get_name_<T2, Arch>() << "@"
                       << fmha_bwd_dq_dk_dv_get_name_<T1, Arch>() << std::flush;
-        // FP32 accumulates dQ atomically. Each warmup and timed iteration
-        // starts a new gradient, including when the caller reuses its workspace.
+        // Packed HCU batches also accumulate dQ atomically. Clear it on every
+        // launch, including warmups and repeats that share a single workspace.
         auto zero_dq = [=](const ck_tile::stream_config& s_) {
-            if constexpr(std::is_base_of_v<FmhaBwdFp32, typename T0::DataType>)
+            if constexpr(std::is_base_of_v<FmhaBwdFp32, typename T0::DataType> ||
+                         (T1::kIsGroupMode &&
+                          (std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>)))
             {
                 const auto total_q = T1::kIsGroupMode ? a.seqlen_q : a.batch * a.seqlen_q;
                 const auto bytes = fmha_bwd_dq_dk_dv_dq_ws_device_upper_bound_<T1, Arch>(
@@ -1056,7 +1107,9 @@ struct fmha_bwd_launcher
             return fmha_bwd_<T0, T1, T2, Arch>(s, a, ds_bytes);
         };
         workspace_size     = host_ws_size_ + device_ws_size;
-        needs_zero_dq_acc_ = fmha_bwd_dq_dk_dv_needs_zero_dq_acc_<T1, Arch>();
+        needs_zero_dq_acc_ = !(T1::kIsGroupMode &&
+                               (std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>)) &&
+                             fmha_bwd_dq_dk_dv_needs_zero_dq_acc_<T1, Arch>();
     }
 
     public:

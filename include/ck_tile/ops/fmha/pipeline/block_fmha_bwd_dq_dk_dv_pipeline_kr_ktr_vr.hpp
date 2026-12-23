@@ -704,7 +704,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                 }
                 else
                 {
-                    return cast_tile<GemmDataType>(p_out_main);
+                    return cast_tile<GemmDataType, !kIsGroupMode>(p_out_main);
                 }
             }();
 
@@ -1061,7 +1061,8 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             auto qt_reg_tensor = load_tile(qt_lds_read_window);
             block_sync_lds();
 
-            const auto ds_gemm = cast_tile<GemmDataType>(ds_out);
+            // Round packed FP16 scores to nearest before the dQ and dK products.
+            const auto ds_gemm = cast_tile<GemmDataType, !kIsGroupMode>(ds_out);
 
             if(debug_dump_mode == 2)
             {

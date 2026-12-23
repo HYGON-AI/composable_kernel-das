@@ -3,9 +3,9 @@
 
 #pragma once
 
-#include "fmha_bwd_fp32_common.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_bwd_fp32_common.hpp"
 
-namespace fmha_fp32 {
+namespace ck_tile::fmha_fp32 {
 
 // A block owns 16 rows of dQ or 16 rows of dK and dV. Recomputing the
 // transposed scores trades two small GEMMs for independent output tiles,
@@ -118,4 +118,4 @@ struct ShortBackward
             ShortBackward{}, dim3(blocks, a.nhead_q, a.batch), dim3(256), 0, BackwardArgs::make(a));
     }
 };
-} // namespace fmha_fp32
+} // namespace ck_tile::fmha_fp32

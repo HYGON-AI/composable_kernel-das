@@ -1175,7 +1175,8 @@ struct FmhaBwdDQDKDVKernel
 #if defined(CK_TILE_FMHA_BWD_FP32_DEBUG_DUMP)
         const auto debug_dump_mode = kargs.debug_dump_mode;
 #else
-        const auto debug_dump_mode = std::is_same_v<QDataType, float> ? 0 : kargs.debug_dump_mode;
+        const auto debug_dump_mode =
+            (std::is_same_v<QDataType, float> || kIsGroupMode) ? 0 : kargs.debug_dump_mode;
 #endif
 
         auto [dk_acc_tile, dv_acc_tile] = FmhaPipeline{}(q_dram_window,

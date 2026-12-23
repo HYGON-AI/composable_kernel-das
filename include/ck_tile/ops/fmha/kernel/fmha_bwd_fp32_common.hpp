@@ -3,11 +3,11 @@
 
 #pragma once
 
-#include "mask.hpp"
+#include "ck_tile/ops/fmha/block/block_masking.hpp"
 #include "ck_tile/host/kernel_launch.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 
-namespace fmha_fp32 {
+namespace ck_tile::fmha_fp32 {
 
 // Match the general pipeline: in TF32, feed unscaled dS to the MMAC and
 // scale dQ/dK after accumulation. This also keeps scale out of the quadratic
@@ -48,8 +48,8 @@ struct BackwardArgs
     template <typename Arguments>
     static BackwardArgs make(const Arguments& a)
     {
-        const auto type = static_cast<mask_enum>(a.mask_type);
-        const bool none = type == mask_enum::no_mask;
+        const auto type = static_cast<GenericAttentionMaskEnum>(a.mask_type);
+        const bool none = type == GenericAttentionMaskEnum::NO_MASK;
         return {
             {static_cast<const float*>(a.q_ptr), a.stride_q, a.nhead_stride_q, a.batch_stride_q},
             {static_cast<const float*>(a.k_ptr), a.stride_k, a.nhead_stride_k, a.batch_stride_k},
@@ -64,8 +64,8 @@ struct BackwardArgs
             ck_tile::make_generic_attention_mask_from_lr_window<
                 ck_tile::SimplifiedGenericAttentionMask<true>>(
                 none ? -1 : a.window_size_left, none ? -1 : a.window_size_right,
-                a.seqlen_q, a.seqlen_k, type == mask_enum::mask_top_left)};
+                a.seqlen_q, a.seqlen_k, type == GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT)};
     }
 };
 
-} // namespace fmha_fp32
+} // namespace ck_tile::fmha_fp32

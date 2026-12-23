@@ -3,13 +3,20 @@
 
 """HCU architecture and launch-contract regression for extended FMHA codegen.
 
-Run with python -B test_hcu_codegen.py. This tests generated source contracts;
-it does not claim numerical support for the extended attention pipelines.
+Run python3 -B example_hcu/ck_tile/01_fmha/tests/test_hcu_codegen.py from the repository root.
+These tests check generated source contracts. Numerical checks run separately.
 """
 import shutil
 import subprocess
+import sys
+import tempfile
 import unittest
 from dataclasses import replace
+from itertools import product
+from pathlib import Path
+
+# Load the example's generator even when invoked outside the source tree.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from codegen.arch import get_factories_for_targets, get_hcu_arch_tag
 from codegen.ops import (
@@ -98,9 +105,55 @@ class HcuCodegenTest(unittest.TestCase):
                     self.assertIn('ck_tile::BlockDropoutBwdReplayHcu<false>', pool.api)
                     if receipt == 600:
                         self.assertIn('dropout_rp_storerandval', policies)
-            _, _, group, _ = fmha_bwd.get_bwd_blobs(
-                [target], '', 400, 'simplified', [64, 128])
-            self.assertFalse(group)
+
+    def test_hcu_varlen_backward(self):
+        expected = {(dtype, d) for dtype in ('fp16', 'bf16') for d in (64, 128)}
+        for target in ('gfx936', 'gfx938'):
+            for receipt in (3, 4, 400, 802):
+                with self.subTest(target=target, receipt=receipt):
+                    pool, dots, kernels, converts = fmha_bwd.get_bwd_blobs(
+                        [target], '', receipt, 'simplified', [64, 128])
+                    self.assertIn('t.is_group_mode == true', pool.api)
+                    for family in (dots, kernels, converts):
+                        group = [k for k in family if k.F_mode == 'group' and k.F_dtype != 'fp32']
+                        self.assertEqual({(k.F_dtype, k.F_hdim) for k in group}, expected)
+                    if receipt == 400:
+                        self.assertTrue(all(k.F_mode == 'group' for k in kernels))
+                        self.assertEqual({k.F_dropout for k in kernels}, {'no', 'dropout_rp'})
+                    else:
+                        self.assertTrue(any(k.F_mode == 'batch' for k in kernels))
+        _, _, gfx946, _ = fmha_bwd.get_bwd_blobs(['gfx946'], '', 3, 'simplified', [64, 128])
+        self.assertEqual({k.F_mode for k in gfx946}, {'batch'})
+
+    def test_torch_varlen_forward_backward_pairing(self):
+        # The wrapper uses padded group kernels and replays the FWD seed/offset.
+        bwd_filter = '*group*psdv*@*group*psd*@*group*_pd1dv1*_ntrload*'
+        dims = [64, 128]
+        dtypes = ('fp16', 'bf16')
+        for target in ('gfx936', 'gfx938'):
+            for impl, masks in (('simplified', ('s_no', 's_mask')), ('generic', ('no', 'causal'))):
+                with self.subTest(target=target, mask=impl):
+                    fwd, forward = fmha_fwd.get_fwd_blobs(
+                        [target], '*group*_lse_*', 4, dims, impl)
+                    bwd, dots, backward, converts = fmha_bwd.get_bwd_blobs(
+                        [target], bwd_filter, 4, impl, dims)
+                    expected = list(product(dtypes, dims, masks, (False, True)))
+                    self.assertCountEqual(
+                        [(k.F_dtype, k.F_hdim, k.F_pipeline.F_mask, k.F_pipeline.F_dropout == 't')
+                         for k in forward], expected)
+                    self.assertCountEqual(
+                        [(k.F_dtype, k.F_hdim, k.F_mask, k.F_dropout == 'dropout_rp')
+                         for k in backward], expected)
+                    for kernels in (dots, converts):
+                        self.assertCountEqual([(k.F_dtype, k.F_hdim) for k in kernels],
+                                              product(dtypes, dims))
+                    self.assertEqual(fwd.render('fmha_fwd_v2').count(
+                        'return ck_tile::fmha_half::dispatch_forward<'), len(expected))
+                    self.assertEqual({k.F_dropout for k in backward}, {'no', 'dropout_rp'})
+                    api = bwd.api
+                    self.assertIn('t.has_dropout == true && t.is_store_randval == false', api)
+                    self.assertIn('ck_tile::BlockDropoutBwdReplayHcu<false>', api)
+                    self.assertNotIn('BlockDropoutBwdLoadRandval', api)
 
     def test_generic_architectures_retain_replay_policies(self):
         for target in ('gfx942', 'gfx950', 'gfx1100', 'gfx1201', 'gfx1250'):
@@ -244,10 +297,53 @@ class HcuCodegenTest(unittest.TestCase):
             pool, _ = fmha_fwd.get_fwd_blobs([target], "", 800, [-1], "simplified")
             api = pool.render("fmha_fwd_v2")
             # One dispatch per supported head dimension and mask variant.
-            self.assertEqual(api.count("return fmha_fp32::forward<"), 4)
+            self.assertEqual(api.count("return ck_tile::fmha_fp32::forward<"), 4)
             self.assertIn("return fmha_fwd_<", api)
             low, _ = fmha_fwd.get_fwd_blobs([target], "", 3, [64, 128], "simplified")
             self.assertNotIn("fmha_fp32::forward", low.render("fmha_fwd_v2"))
+
+    def test_online_forward_passes_precision_and_fallback_to_library(self):
+        modes = {"fp32": "false", "tf32": "true", "fp16": "false", "bf16": "true"}
+        for target in ("gfx936", "gfx938"):
+            arch = get_hcu_arch_tag(target)
+            seen = set()
+            for receipt, mask in ((812, "simplified"), (4, "generic")):
+                _, kernels = fmha_fwd.get_fwd_blobs([target], "", receipt, [64, 128], mask)
+                for kernel in kernels:
+                    trait = kernel.api_trait()
+                    if trait.use_online_fp32() or trait.use_packed_half():
+                        seen.add(trait.dtype)
+                        self.assertEqual(
+                            trait.launch_call(),
+                            f"{trait.launcher}<trait_, {arch}, {modes[trait.dtype]}>"
+                            f"(s, a, fmha_fwd_<trait_, {arch}>)",
+                        )
+            self.assertEqual(seen, set(modes))
+
+    def test_half_online_forward_dispatch_is_limited_to_group_lse(self):
+        for target in ("gfx936", "gfx938"):
+            for receipt, mask in ((3, "simplified"), (4, "generic"), (802, "simplified")):
+                with self.subTest(target=target, receipt=receipt, mask=mask):
+                    pool, kernels = fmha_fwd.get_fwd_blobs(
+                        [target], "", receipt, [64, 128], mask
+                    )
+                    api = pool.render("fmha_fwd_v2")
+                    self.assertEqual(api.count("return ck_tile::fmha_half::dispatch_forward<"),
+                                     16 if receipt == 4 else 8)
+                    self.assertIn("return fmha_fwd_<", api)
+                    selected = [k.api_trait() for k in kernels if k.api_trait().use_packed_half()]
+                    self.assertEqual({(int(t.hdim), t.dtype) for t in selected},
+                                     {(d, p) for d in (64, 128) for p in ("fp16", "bf16")})
+                    self.assertEqual({t.dropout for t in selected},
+                                     {"f", "t"} if receipt == 4 else {"f"})
+                    for field, value in (("mode", "batch"), ("vlayout", "col"),
+                                         ("lse", "f"), ("bias", "alibi"),
+                                         ("sink", "t"), ("logits", "t"), ("skip", "t"),
+                                         ("qscale", "pertensor"), ("hdim", 32)):
+                        self.assertEqual(replace(selected[0], **{field: value}).launcher,
+                                         "fmha_fwd_")
+        other, _ = fmha_fwd.get_fwd_blobs(["gfx946"], "", 3, [64, 128], "simplified")
+        self.assertNotIn("fmha_half::", other.render("fmha_fwd_v2"))
 
     def test_gfx936_fp32_bwd_includes_official_d32_tile(self):
         _, _, kernels, _ = fmha_bwd.get_bwd_blobs(
@@ -340,13 +436,12 @@ class HcuCodegenTest(unittest.TestCase):
             self.assertTrue({('f', 'f'), ('t', 'f'), ('f', 't'), ('t', 't')} <= combos)
 
     def test_fwd_api_dispatch_skpad_and_dropout(self):
-        import tempfile
-        from pathlib import Path
         for target in ('gfx936', 'gfx938'):
             with tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp)
                 fmha_fwd.write_blobs([target], out, '', 3, [64, 128], 'simplified')
                 api = (out / 'fmha_fwd_api.cpp').read_text()
+                self.assertIn('#include "ck_tile/ops/fmha/kernel/fmha_fwd_half_online.hpp"', api)
                 # seqlen_k % 64 快速档与非对齐回退档
                 self.assertIn('a.seqlen_k % 64 == 0', api)
                 self.assertIn('a.cu_seqlen_k_ptr != nullptr', api)

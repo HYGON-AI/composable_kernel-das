@@ -76,7 +76,8 @@ auto create_args(int argc, char* argv[])
                 "random seed used for initializing input tensors. 0 for "
                 "non-deterministic seed")
         .insert("p_drop", "0", "0~1 probability of dropout")
-        .insert("store_randval", "1", "FP32/TF32 validation: also save and check replayed dropout bytes")
+        .insert("store_randval", "1", "save and check dropout bytes during validation")
+        .insert("s_randval", "", "override store_randval; use 0 for receipt 4 replay")
         .insert("drop_seed", "1", "seed for dropout random number generator")
         .insert("drop_offset", "0", "offset for dropout random number generator")
         .insert(
@@ -171,7 +172,9 @@ auto run(const ck_tile::ArgParser& arg_parser)
                                         stream_config,
                                         json,
                                         arg_parser.get_str("sink_regime"),
-                                        arg_parser.get_bool("store_randval"),
+                                        arg_parser.get_str("s_randval").empty()
+                                            ? arg_parser.get_bool("store_randval")
+                                            : arg_parser.get_bool("s_randval"),
                                         data_type == "tf32");
 }
 

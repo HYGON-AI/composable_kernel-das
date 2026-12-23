@@ -92,7 +92,7 @@ O、LSE 使用 `atol=rtol=4e-3`，dQ、dK、dV 使用 `atol=rtol=1e-2`。另对�
 
 ## FP32：CK 与 Torch 2.14.1 Eager（禁用 TF32）
 
-CK 的矩阵乘、累加、softmax 中间值及张量存储均使用 FP32。[构建与启用](README.md#pure-fp32-training-on-gfx936-and-gfx938) · [复测](#reproduce)
+CK 的矩阵乘、累加、softmax 中间值及张量存储均使用 FP32。[构建与启用](../README.md#pure-fp32-training-on-gfx936-and-gfx938) · [复测](#reproduce)
 
 <a id="936-unmasked"></a>
 
@@ -286,7 +286,7 @@ CK 的矩阵乘、累加、softmax 中间值及张量存储均使用 FP32。[构
 
 ## TF32：CK 与 Torch 2.14.1 Eager（允许 TF32）
 
-CK 的输入、输出及梯度存储均为 FP32。前向 QKᵀ、PV 和反向矩阵乘使用原生 TF32；累加、缩放、掩码、softmax、exp、log、LSE 及归约使用 FP32。[构建与启用](README.md#tf32-training-on-gfx936-and-gfx938) · [复测](#tf32-reproduce)
+CK 的输入、输出及梯度存储均为 FP32。前向 QKᵀ、PV 和反向矩阵乘使用原生 TF32；累加、缩放、掩码、softmax、exp、log、LSE 及归约使用 FP32。[构建与启用](../README.md#tf32-training-on-gfx936-and-gfx938) · [复测](#tf32-reproduce)
 
 <a id="tf32-gfx936-none"></a>
 
@@ -520,7 +520,7 @@ CHECK
 
 ### 2. 构建性能测试程序
 
-前向和反向使用相同的 Receipt：FP32 为 800，TF32 为 810。过滤器只选择本次性能测试所需的实例。构建目标及选项见 [CMakeLists.txt](CMakeLists.txt)。
+前向和反向使用相同的 Receipt：FP32 为 800，TF32 为 810。过滤器只选择本次性能测试所需的实例。构建目标及选项见 [CMakeLists.txt](../CMakeLists.txt)。
 
 ```bash
 gcc_lib=$(dirname "$(g++ -print-file-name=libstdc++.so)")
@@ -551,7 +551,7 @@ run_fmha() {
   local prec=$1 run=$2 card=$3
   local build="$work/build-$prec"
   mkdir "$work/$run"
-  HIP_VISIBLE_DEVICES="$card" python3 -B -u "$fmha/benchmark_fp32.py" \
+  HIP_VISIBLE_DEVICES="$card" python3 -B -u "$fmha/benchmarks/benchmark_fp32.py" \
     --prec "$prec" --exe "$build/bin/tile_fmha_fp32_benchmark" \
     --output "$work/$run/$prec.tsv" 2>&1 | tee "$work/$run/$prec.log"
 }

@@ -187,7 +187,7 @@ int override_num_splits_if_necessary(
         return num_splits;
     }
 
-    // tile size should match the generate.py
+    // Match the query tile size in codegen/ops/fmha_fwd_splitkv.py.
     const int kM0 = 64;
 
     const int num_m_blocks = ck_tile::integer_divide_ceil(max_seqlen_q, kM0);
@@ -2475,6 +2475,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
 #if defined(CK_TILE_FMHA_ENABLE_DROPOUT_REF)
                 ck_tile::HostTensor<RandValOutputDataType> randval_host_ref(
                     {nhead, real_seqlen_q, real_seqlen_k});
+                const auto arch = ck_tile::get_hcu_target_enum();
+                const bool replay_half = mode == mode_enum::group &&
+                    (std::is_same_v<DataTypeConfig, FmhaFwdFp16> ||
+                     std::is_same_v<DataTypeConfig, FmhaFwdBf16>) &&
+                    (arch == ck_tile::hcu_target_enum::gfx936 ||
+                     arch == ck_tile::hcu_target_enum::gfx938);
                 if(pack_queries)
                 {
                     // Philox uses the head and row of the packed launch. The resulting
@@ -2484,6 +2490,10 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     ck_tile::reference_batched_dropout_randval<true>(packed, wb, drop_seed, drop_offset);
                     std::copy_n(packed.data(), packed.size(), randval_host_ref.data());
                 }
+                else if(replay_half)
+                    ck_tile::reference_batched_dropout_randval<true>(
+                        randval_host_ref, wb, drop_seed, drop_offset,
+                        arch == ck_tile::hcu_target_enum::gfx938);
                 else
                     ck_tile::reference_batched_dropout_randval<is_fp32>(
                         randval_host_ref, wb, drop_seed, drop_offset);

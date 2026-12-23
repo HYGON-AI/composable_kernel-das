@@ -6,10 +6,13 @@
 #pragma once
 
 #include "ck_tile/core.hpp"
+#include "ck_tile/core/utility/philox_rand.hpp"
 // [HCU移植] 由上游 MFMA 头改为 HCU MMAC 头。dropout 随机数布局不再硬编码 MFMA SwizzleA 编码，
 // 改为从实际 warp gemm 的 WG::CWarpDstrEncoding 通用推导（见下方 RandValBlockInnerPartDstrEncoding），
 // 以保证 fwd/bwd 随机数布局与所用 MMAC warp gemm 一致。
 #include "ck_tile/ops/gemm/warp/warp_mmac_gemm.hpp"
+
+#include <variant>
 
 namespace ck_tile {
 
@@ -861,5 +864,103 @@ struct BlockDropoutBwdReplayHcu
     const unsigned long long offset_;
     const uint8_t threshold_;
 };
+
+// The packed FP16/BF16 kernels generate and replay the same mask without storing it.
+namespace fmha_half {
+
+// Match the qr_async 16x64 Philox tile. For each lane gfx936 assigns one
+// query and 16 keys, while gfx938 assigns four queries and four keys.
+struct DropoutRng
+{
+    using Words = ck_tile::ext_vector_t<uint32_t, 4>;
+    using Bytes = ck_tile::ext_vector_t<uint8_t, 4>;
+    ck_tile::philox ph;
+
+    CK_TILE_DEVICE Words tile(int m, int n) const
+    {
+        const auto v = ph.get_philox_4x32(uint64_t(m / 16) | (uint64_t(n / 64) << 32));
+        return Words{v.x, v.y, v.z, v.w};
+    }
+
+    // Forward lane (g, l) needs row l and keys g + 4*j in each 16-key step.
+    CK_TILE_DEVICE static Bytes forward(Words words, int step)
+    {
+#if defined(__gfx938__)
+        const int l = threadIdx.x % 16;
+        const int g = threadIdx.x / 16 % 4;
+        uint32_t pack = 0;
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            pack |= ((words[j] >> (8 * step)) & 255u) << (8 * j);
+        Bytes bytes{};
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            bytes[j] = __shfl(pack, 16 * (l / 4) + g + 4 * j, 64) >> (8 * (l % 4));
+        return bytes;
+#else
+        return ck_tile::bit_cast<Bytes>(words[step]);
+#endif
+    }
+
+    // Backward lane (g, l) owns rows 4*g + j and key 16*wave + l.
+    CK_TILE_DEVICE static Bytes backward(Words words, int wave)
+    {
+        Bytes bytes{};
+#if defined(__gfx938__)
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            bytes[j] = words[j] >> (8 * wave);
+#else
+        const int l = threadIdx.x % 16;
+        const int g = threadIdx.x / 16 % 4;
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            bytes[j] = __shfl(words[wave], 16 * (l % 4) + 4 * g + j, 64) >> (8 * (l / 4));
+#endif
+        return bytes;
+    }
+};
+
+struct DropoutArgs
+{
+    uint64_t seed, offset;
+    const uint64_t *seed_ptr, *offset_ptr;
+    int nheads;
+    float inv_keep;
+    uint8_t threshold;
+
+    template <typename A>
+    static DropoutArgs make(const A& a)
+    {
+        DropoutArgs d{};
+        const float keep = 1.f - a.p_drop;
+        d.inv_keep       = 1.f / keep;
+        d.threshold      = static_cast<uint8_t>(keep * 255.f);
+        d.nheads         = a.nhead_q;
+        if(a.drop_seed_offset.index() == 0)
+        {
+            const auto& pair = std::get<0>(a.drop_seed_offset);
+            d.seed           = pair.first;
+            d.offset         = pair.second;
+        }
+        else
+        {
+            const auto& pair = std::get<1>(a.drop_seed_offset);
+            d.seed_ptr       = static_cast<const uint64_t*>(pair.first);
+            d.offset_ptr     = static_cast<const uint64_t*>(pair.second);
+        }
+        return d;
+    }
+
+    CK_TILE_DEVICE DropoutRng rng(int batch, int head) const
+    {
+        const auto s = seed_ptr ? *seed_ptr : seed;
+        const auto o = offset_ptr ? *offset_ptr : offset;
+        const auto lane_offset = (uint64_t(batch) * nheads + head) * 64 + threadIdx.x % 64;
+        return {ck_tile::philox(s, o + lane_offset)};
+    }
+};
+
+} // namespace fmha_half
 
 } // namespace ck_tile

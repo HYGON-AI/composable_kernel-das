@@ -54,7 +54,11 @@ struct FmhaFwdKernel
     static constexpr bool kStoreLSE         = FmhaPipeline::kStoreLSE;
     static constexpr bool kHasDropout       = FmhaPipeline::kHasDropout;
     static constexpr bool kHasSink          = FmhaPipeline::Problem::kHasSink;
-    static constexpr bool kUseLogicalLengths = std::is_same_v<QDataType, float>;
+    // Group offsets describe storage. Causal alignment must use the valid
+    // query and key lengths, even when each sample has trailing padding.
+    static constexpr bool kUseLogicalLengths =
+        std::is_same_v<QDataType, float> ||
+        (kIsGroupMode && (std::is_same_v<QDataType, fp16_t> || std::is_same_v<QDataType, bf16_t>));
     static constexpr bool kDoFp8StaticQuant = FmhaPipeline::Problem::kDoFp8StaticQuant;
     using FmhaMask                 = ck_tile::remove_cvref_t<typename FmhaPipeline::FmhaMask>;
     static constexpr bool kHasMask = FmhaMask::IsMasking;

@@ -3,10 +3,10 @@
 
 #pragma once
 
-#include "fmha_bwd_fp32_common.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_bwd_fp32_common.hpp"
 #include <limits>
 
-namespace fmha_fp32 {
+namespace ck_tile::fmha_fp32 {
 
 // This kernel reads complete 64-token tiles. Keep tails and highly asymmetric
 // attention on the general path. At D64 the extra score GEMMs pay off only
@@ -22,7 +22,7 @@ int long_tile_rows(const Arguments& a)
 
     const auto heads = static_cast<int64_t>(a.batch) * a.nhead_q;
     const int length = sq > sk ? sq : sk;
-    const bool causal = a.mask_type != static_cast<int>(mask_enum::no_mask) &&
+    const bool causal = a.mask_type != static_cast<int>(GenericAttentionMaskEnum::NO_MASK) &&
                         a.window_size_left < 0 && a.window_size_right == 0;
     if constexpr(D == 64)
     {
@@ -49,7 +49,7 @@ bool use_vector_bwd(const Arguments& a, bool causal)
        a.nhead_q != a.nhead_k ||
        a.stride_q != D || a.stride_k != D || a.stride_v != D || a.stride_do != D ||
        a.stride_dq != D || a.stride_dk != D || a.stride_dv != D ||
-       (!causal && a.mask_type != static_cast<int>(mask_enum::no_mask)))
+       (!causal && a.mask_type != static_cast<int>(GenericAttentionMaskEnum::NO_MASK)))
         return false;
 
     // The unmasked D128 inner loop uses byte offsets in buffer loads.
@@ -983,4 +983,4 @@ struct HeadBackward
     }
 };
 
-} // namespace fmha_fp32
+} // namespace ck_tile::fmha_fp32

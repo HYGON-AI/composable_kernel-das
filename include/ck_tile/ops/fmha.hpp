@@ -15,7 +15,7 @@
 #include "ck_tile/ops/fmha/block/block_rotary_embedding.hpp"
 #include "ck_tile/ops/fmha/block/page_block_navigator.hpp"
 // Keep optional backward and extended forward headers behind their feature switches.
-// The corresponding example/instance targets enable them in 01_fmha/CMakeLists.txt.
+// The example and instance targets in example_hcu/ck_tile/01_fmha/CMakeLists.txt enable them.
 #if defined(CK_TILE_FMHA_ENABLE_BWD_HEADERS)
 #include "ck_tile/ops/fmha/kernel/fmha_bwd_kernel.hpp"
 #endif

@@ -285,6 +285,7 @@ message(DEBUG "adding example ${EXAMPLE_FMHA_BWD}")
 # not using add_example_executable() to add this target, since we don't want this to be included in
 # "make all/install/check"
 add_executable(${EXAMPLE_FMHA_BWD} EXCLUDE_FROM_ALL example_fmha_bwd.cpp)
+target_compile_definitions(${EXAMPLE_FMHA_BWD} PRIVATE CK_TILE_FMHA_BWD_RECEIPT=${FMHA_BWD_RECEIPT})
 target_link_libraries(${EXAMPLE_FMHA_BWD} ${FMHA_BWD_INSTANCES})
 target_include_directories(${EXAMPLE_FMHA_BWD} PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 
@@ -298,8 +299,20 @@ set_property(GLOBAL PROPERTY RULE_MESSAGES OFF)
 if(("gfx936" IN_LIST INST_TARGETS OR "gfx938" IN_LIST INST_TARGETS)
    AND FMHA_FWD_RECEIPT MATCHES "^(800|802|810|812)$"
    AND FMHA_BWD_RECEIPT MATCHES "^(800|802|810|812)$")
-  add_executable(tile_fmha_fp32_benchmark EXCLUDE_FROM_ALL benchmark_fp32.cpp)
+  add_executable(tile_fmha_fp32_benchmark EXCLUDE_FROM_ALL benchmarks/benchmark_fp32.cpp)
   target_link_libraries(tile_fmha_fp32_benchmark PRIVATE
     ${FMHA_FWD_INSTANCES} ${FMHA_BWD_INSTANCES})
   target_include_directories(tile_fmha_fp32_benchmark PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+endif()
+
+# Packed FP16 / BF16 attention with the same inputs as the Torch harness.
+if(("gfx936" IN_LIST INST_TARGETS OR "gfx938" IN_LIST INST_TARGETS)
+   AND FMHA_FWD_RECEIPT MATCHES "^(3|4|802)$"
+   AND FMHA_BWD_RECEIPT MATCHES "^(3|4|802)$")
+  add_executable(tile_fmha_fp16_bf16_benchmark EXCLUDE_FROM_ALL benchmarks/benchmark_fp16_bf16.cpp)
+  target_compile_definitions(tile_fmha_fp16_bf16_benchmark PRIVATE
+    CK_TILE_FMHA_FWD_RECEIPT=${FMHA_FWD_RECEIPT} CK_TILE_FMHA_BWD_RECEIPT=${FMHA_BWD_RECEIPT})
+  target_link_libraries(tile_fmha_fp16_bf16_benchmark PRIVATE
+    ${FMHA_FWD_INSTANCES} ${FMHA_BWD_INSTANCES})
+  target_include_directories(tile_fmha_fp16_bf16_benchmark PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 endif()

@@ -2,17 +2,15 @@
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 
-#
-# in order to run this script you'd first need to build the tile_example_fmha_fwd and tile_eaxmple_fmha_bwd executables in ../build/bin/
-#
-# run the script as "./run_full_test.sh <tag for your test environment> <branch name> <host name> <gpu_arch>
-# input arguments: 
-# environment tag  : a string describing the specifics of your test environment
-# branch name      : name of the branch in git repo (git status | grep -e 'On branch')
-# host name        : $hostname
-# gpu architecture: e.g., gfx90a, or gfx942, etc.
+# Build tile_example_fmha_fwd and tile_example_fmha_bwd first. From the
+# build directory, pass the path to this script in the source tree, e.g.
+# bash ../example_hcu/ck_tile/01_fmha/script/run_full_test.sh <env> <branch> <host> <gpu_arch>
+# The smoke tests and benchmarks search the current directory for executables.
+# This suite logs ROCm tool versions. For HCU validation, see the Python
+# commands in example_hcu/ck_tile/01_fmha/README.md.
 
 set -euo pipefail
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 
 #get the command line arguments:
 export env_type=$1
@@ -37,15 +35,15 @@ function print_log_header(){
 }
 
 #run verification tests
-time example/ck_tile/01_fmha/script/smoke_test_fwd.sh
-time example/ck_tile/01_fmha/script/smoke_test_bwd.sh
+time bash "$script_dir/smoke_test_fwd.sh"
+time bash "$script_dir/smoke_test_bwd.sh"
 
 #run performance benchmarks
 export fmha_fwd_log="perf_fmha_fwd_$GPU_arch.log"
 print_log_header $fmha_fwd_log $env_type $branch $host_name
-time example/ck_tile/01_fmha/script/benchmark_fwd.sh 2>&1 | tee -a $fmha_fwd_log
+time bash "$script_dir/../benchmarks/benchmark_fwd.sh" 2>&1 | tee -a $fmha_fwd_log
 
 export fmha_bwd_log="perf_fmha_bwd_$GPU_arch.log"
 print_log_header $fmha_bwd_log $env_type $branch $host_name
-time example/ck_tile/01_fmha/script/benchmark_bwd.sh 2>&1 | tee -a $fmha_bwd_log
+time bash "$script_dir/../benchmarks/benchmark_bwd.sh" 2>&1 | tee -a $fmha_bwd_log
 
