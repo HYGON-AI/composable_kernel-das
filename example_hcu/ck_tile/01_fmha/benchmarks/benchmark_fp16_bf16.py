@@ -99,10 +99,13 @@ def eager(qkv, lengths, hidden, p_drop, keep=None):
 def validate(row, actual, inputs, lengths, hidden, random):
     qkv = [x.float().requires_grad_() for x in inputs[:3]]
     keep = None
+    # Match the float argument of both CK launches before forming 1 - p.
+    # At e.g. p=0.99999 the difference also affects the output scale.
+    p_drop = torch.tensor(row['p_drop'], dtype=torch.float32)
     if random is not None:
-        threshold = int((1 - torch.tensor(row['p_drop'], dtype=torch.float32)) * 255)
+        threshold = int((1 - p_drop) * 255)
         keep = random.to('cuda') <= threshold
-    out, lse = eager(qkv, lengths, hidden, row['p_drop'], keep)
+    out, lse = eager(qkv, lengths, hidden, p_drop.item(), keep)
     gradients = torch.autograd.grad(out, qkv, inputs[3].float())
     failures = []
     for name, got, ref in zip(OUTPUTS, actual, (out.detach(), *gradients, lse.detach())):
@@ -180,8 +183,8 @@ def main():
     parser.add_argument('--num-shards', type=int, default=1)
     parser.add_argument('--shard-index', type=int, default=0, help='zero-based shard index')
     args = parser.parse_args()
-    if not 0 <= args.p_drop < 1:
-        parser.error('Expected 0 <= p-drop < 1')
+    if not 0 <= args.p_drop < 1 or torch.tensor(args.p_drop, dtype=torch.float32).item() >= 1:
+        parser.error('Expected 0 <= p-drop < 1 in FP32')
     shapes = [tuple(args.shape)] if args.shape else SHAPES
     if shapes[0] not in SHAPES:
         parser.error('Expected B=1/8 H=8/32 S=64/128/512/1024/2048 D=64/128')

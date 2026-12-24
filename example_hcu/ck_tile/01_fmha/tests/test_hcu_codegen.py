@@ -131,7 +131,8 @@ class HcuCodegenTest(unittest.TestCase):
         dims = [64, 128]
         dtypes = ('fp16', 'bf16')
         for target in ('gfx936', 'gfx938'):
-            for impl, masks in (('simplified', ('s_no', 's_mask')), ('generic', ('no', 'causal'))):
+            for impl, masks in (('simplified', ('s_no', 's_mask')),
+                                ('generic', ('no', 'causal', 'generic'))):
                 with self.subTest(target=target, mask=impl):
                     fwd, forward = fmha_fwd.get_fwd_blobs(
                         [target], '*group*_lse_*', 4, dims, impl)
@@ -154,6 +155,73 @@ class HcuCodegenTest(unittest.TestCase):
                     self.assertIn('t.has_dropout == true && t.is_store_randval == false', api)
                     self.assertIn('ck_tile::BlockDropoutBwdReplayHcu<false>', api)
                     self.assertNotIn('BlockDropoutBwdLoadRandval', api)
+
+    def test_hcu_mask_coverage_by_receipt(self):
+        # Check actual compute kernels. An API-only build still compiles.
+        dims = (64, 128)
+        modes = ('batch', 'group')
+        dtypes = ('fp16', 'bf16')
+        implementations = {'simplified': ('s_no', 's_mask'),
+                           'generic': ('no', 'causal', 'generic')}
+        # Aiter uses different receipts for forward and backward.
+        pairs = [(r, r, modes) for r in (2, 3, 4, 600, 700, 802)]
+        pairs.extend([(100, 300, ('batch',)), (200, 400, ('group',))])
+        for target, impl, (fwd, bwd, supported) in product(
+                ('gfx936', 'gfx938'), implementations, pairs):
+            with self.subTest(target=target, impl=impl, fwd=fwd, bwd=bwd):
+                _, forward = fmha_fwd.get_fwd_blobs(
+                    [target], '*_psskddv_*_lse_ndropout*', fwd, list(dims), impl)
+                _, dots, backward, converts = fmha_bwd.get_bwd_blobs(
+                    [target], '*psdv*@*psd*@*_pd1dv1*_ndropout*_ntrload*',
+                    bwd, impl, list(dims))
+                expected = set(product(dtypes, supported, dims, implementations[impl]))
+                for kernels in (dots, converts):
+                    self.assertEqual({(k.F_dtype, k.F_mode, k.F_hdim) for k in kernels
+                                      if k.F_dtype in dtypes}, set(product(dtypes, supported, dims)))
+                for kernels in (forward, backward):
+                    actual = set()
+                    for k in kernels:
+                        if k.F_dtype not in dtypes:
+                            continue
+                        mask = k.F_pipeline.F_mask if kernels is forward else k.F_mask
+                        actual.add((k.F_dtype, k.F_mode, k.F_hdim, mask))
+                        if mask == 'causal':
+                            # t:1,0 and b:1,0 select the causal API trait in both
+                            # modes. The pipeline must enforce the left edge too.
+                            source = k.render() if kernels is forward else k.template
+                            self.assertIn('= FmhaMasks::CausalMask;', source)
+                            self.assertIn('FmhaMasks::GenericMask,', source)
+                    self.assertEqual(actual, expected)
+
+    def test_extended_forward_window_masks(self):
+        # t: and b: can set a finite left edge. Keep the causal API tag
+        # and use a two-sided mask in both extended HCU pipelines.
+        for target, impl in product(('gfx936', 'gfx938'), ('generic', 'simplified')):
+            split = fmha_fwd_splitkv.get_fwd_splitkv_blobs(
+                [target], '*_batch*_psskddv_*_nsink', 600, impl, [64])
+            _, paged = fmha_pagedkv_prefill.get_fwd_blobs(
+                [target], '*_pssk_*_nskip_*_nsink', 600, [64], impl)
+            for family, kernels in (('split', split), ('paged', paged)):
+                with self.subTest(target=target, mask=impl, family=family):
+                    masks = ('no', 'causal', 'generic') if impl == 'generic' else ('s_no', 's_mask')
+                    self.assertEqual({(k.F_dtype, k.F_pipeline.F_mask) for k in kernels},
+                                     set(product(('fp16', 'bf16'), masks)))
+                    for k in kernels:
+                        source = k.template
+                        pipeline_mask = f'fmha_mask_{k.F_idx}'
+                        if k.F_pipeline.F_mask == 'causal':
+                            self.assertIn('= FmhaMasks::CausalMask;', source)
+                            pipeline_mask = 'FmhaMasks::GenericMask'
+                        self.assertIn(f'fmha_variant_{k.F_idx},\n    {pipeline_mask},', source)
+
+    def test_minimal_fp32_receipt_keeps_unmasked_kernels(self):
+        for target in ('gfx936', 'gfx938'):
+            for impl, mask in (('simplified', 's_no'), ('generic', 'no')):
+                with self.subTest(target=target, impl=impl):
+                    _, fwd = fmha_fwd.get_fwd_blobs([target], '', 801, [128], impl)
+                    _, _, bwd, _ = fmha_bwd.get_bwd_blobs([target], '', 801, impl, [128])
+                    self.assertEqual({k.F_pipeline.F_mask for k in fwd}, {mask})
+                    self.assertEqual({k.F_mask for k in bwd}, {mask})
 
     def test_generic_architectures_retain_replay_policies(self):
         for target in ('gfx942', 'gfx950', 'gfx1100', 'gfx1201', 'gfx1250'):
@@ -328,14 +396,15 @@ class HcuCodegenTest(unittest.TestCase):
                         [target], "", receipt, [64, 128], mask
                     )
                     api = pool.render("fmha_fwd_v2")
+                    masks = ("no", "causal", "generic") if mask == "generic" else ("s_no", "s_mask")
+                    dropout = ("f", "t") if receipt == 4 else ("f",)
+                    expected = list(product((64, 128), ("fp16", "bf16"), masks, dropout))
                     self.assertEqual(api.count("return ck_tile::fmha_half::dispatch_forward<"),
-                                     16 if receipt == 4 else 8)
+                                     len(expected))
                     self.assertIn("return fmha_fwd_<", api)
                     selected = [k.api_trait() for k in kernels if k.api_trait().use_packed_half()]
-                    self.assertEqual({(int(t.hdim), t.dtype) for t in selected},
-                                     {(d, p) for d in (64, 128) for p in ("fp16", "bf16")})
-                    self.assertEqual({t.dropout for t in selected},
-                                     {"f", "t"} if receipt == 4 else {"f"})
+                    self.assertCountEqual(
+                        [(int(t.hdim), t.dtype, t.mask, t.dropout) for t in selected], expected)
                     for field, value in (("mode", "batch"), ("vlayout", "col"),
                                          ("lse", "f"), ("bias", "alibi"),
                                          ("sink", "t"), ("logits", "t"), ("skip", "t"),
@@ -442,6 +511,13 @@ class HcuCodegenTest(unittest.TestCase):
                 fmha_fwd.write_blobs([target], out, '', 3, [64, 128], 'simplified')
                 api = (out / 'fmha_fwd_api.cpp').read_text()
                 self.assertIn('#include "ck_tile/ops/fmha/kernel/fmha_fwd_half_online.hpp"', api)
+                # Validate before either fast dispatch or fallback. A direct
+                # specialization call does not pass through the public API.
+                self.assertLess(api.index('validate_fmha_dropout_args(args,'),
+                                api.index('fmha_fwd_v3(traits, args, config)'))
+                instance = next(out.glob('fmha_fwd_d64_fp16_*_dropout_*.cpp')).read_text()
+                self.assertLess(instance.index('validate_fmha_dropout_args(a,'),
+                                instance.index('::launch_kernel('))
                 # seqlen_k % 64 快速档与非对齐回退档
                 self.assertIn('a.seqlen_k % 64 == 0', api)
                 self.assertIn('a.cu_seqlen_k_ptr != nullptr', api)

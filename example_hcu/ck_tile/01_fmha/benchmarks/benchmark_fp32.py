@@ -184,6 +184,8 @@ def main():
     parser.add_argument('--shape', type=int, nargs=4, metavar=('B', 'H', 'S', 'D'),
                         help='one shape from the report (default: all 40)')
     parser.add_argument('--mask', choices=MASKS, help='default: run both masks')
+    parser.add_argument('--check-speedup', action='store_true',
+                        help='fail if any CK forward or backward median exceeds Torch Eager')
     args = parser.parse_args()
     exe = args.exe.resolve(strict=True)
     shapes = [tuple(args.shape)] if args.shape else SHAPES
@@ -231,6 +233,12 @@ def main():
                 ratios = [r[f'{op}_speedup'] for r in group]
                 print(f'{mask} {op} CK faster {sum(x > 1 for x in ratios)}/{len(group)} '
                       f'median speedup {median(ratios):.3f}x')
+    if args.check_speedup:
+        slower = [f"{op} B={r['B']} H={r['H']} S={r['S']} D={r['D']} mask={r['mask']}"
+                  for r in rows for op in ('fwd', 'bwd')
+                  if r[f'ck_{op}_ms'] > r[f'torch_{op}_ms']]
+        if slower:
+            raise SystemExit('CK exceeded Torch Eager time for\n' + '\n'.join(slower))
     print(f'PASS {len(rows)}/{len(cases)} -> {args.output}')
 
 

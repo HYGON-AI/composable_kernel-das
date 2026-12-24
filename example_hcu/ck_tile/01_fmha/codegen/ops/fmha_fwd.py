@@ -132,7 +132,7 @@ using fmha_pipeline_problem = ck_tile::BlockFmhaPipelineProblem<
     typename FmhaFwdTypeConfig<fmha_dtype>::ODataType,
     fmha_shape,
     {F_mode},
-    fmha_mask,
+    {F_pipeline_mask},
     fmha_traits>;
 
 using fmha_pipeline = {F_pipeline}<
@@ -154,6 +154,8 @@ using trait = fmha_fwd_traits_<{F_hdim}, {F_dtype}, {F_mode},{F_bm0}, {F_bn0}, {
 template<>
 float fmha_fwd_<trait, {F_arch.tag}>(const ck_tile::stream_config& s, fmha_fwd_args a)
 {{
+    if(!ck_tile::validate_fmha_dropout_args(a, trait::kIsGroupMode, trait::kHasDropout, a.s_randval))
+        return -1;
     using k_ = fmha_kernel;
     if(s.log_level_ > 0)
         std::cout << ", {F_kname}" << std::flush;{F_unaligned}
@@ -249,6 +251,8 @@ float {F_func_name}([[maybe_unused]] fmha_fwd_traits t, [[maybe_unused]] fmha_fw
 """
 FMHA_FWD_API_FOOTER = """
 float fmha_fwd(fmha_fwd_traits traits, fmha_fwd_args args, const ck_tile::stream_config& config) {
+    if(!ck_tile::validate_fmha_dropout_args(args, traits.is_group_mode, traits.has_dropout, args.s_randval))
+        return -1;
     if (args.max_seqlen_q > 1) {
         float r = fmha_fwd_v3(traits, args, config);
         if (r >= 0) return r;
@@ -772,6 +776,9 @@ class FmhaFwdKernel:
             return "fmha_fwd_create_kargs_and_grids"
 
     def render(self) -> str:
+        pipeline_mask = "fmha_mask"
+        if self.F_arch.needs_window_mask(self.F_dtype, self.F_pipeline.F_mask):
+            pipeline_mask = get_mask_cpp_type("generic")
         return type(self)._get_kernel_header(self.F_pipeline.tag) + type(
             self
         )._KERNEL_BODY_TEMPLATE.format(
@@ -811,6 +818,7 @@ class FmhaFwdKernel:
             F_occupancy=self.F_tile.F_occupancy,
             F_pipeline_enum=PIPELINE_ENUM_MAP[self.F_pipeline.tag],
             F_mask=get_mask_cpp_type(self.F_pipeline.F_mask),
+            F_pipeline_mask=pipeline_mask,
             F_mode=MODE_MAP[self.F_mode],
             F_trload=BOOL_MAP[self.F_pipeline.F_trload],
             F_pipeline=PIPELINE_MAP[self.F_pipeline.tag],
@@ -1351,7 +1359,9 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
                 )
             ]
 
-        masks = ("s_no", "s_mask") if mask_impl == "simplified" else ("no", "causal")
+        masks = get_mask_map(mask_impl)
+        if cls.arch.name == "gfx946" and mask_impl == "generic":
+            masks = ("no", "causal")
         return [
             FmhaFwdPipeline(
                 "qr_async",
@@ -1813,7 +1823,7 @@ def get_product(receipt: int) -> Product:
             cond &= kernel_ctx.pipeline.F_dropout == "f"
             cond &= kernel_ctx.pipeline.F_skip == "f"
             cond &= kernel_ctx.pipeline.F_logits == "f"
-            cond &= kernel_ctx.pipeline.F_mask == "s_no"
+            cond &= kernel_ctx.pipeline.F_mask in ("s_no", "no")
             return cond
 
         return Product(name="fp32 only, minimal set of parameters", rule=fit)

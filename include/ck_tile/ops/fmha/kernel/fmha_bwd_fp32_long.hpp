@@ -138,12 +138,14 @@ CK_TILE_HOST_DEVICE constexpr size_t ds_head_size(size_t s, bool causal)
 template <bool Gfx936, bool UseTF32, int D>
 int head_passes(int batch, int h, int s, size_t ds_budget, bool causal)
 {
-    if(batch <= 0 || h <= 0 || (causal && (Gfx936 || !UseTF32)))
+    // On gfx938 the packed triangle also pays off for long FP32 D128
+    // sequences. Keep shorter FP32 sequences on the vector path.
+    if(batch <= 0 || h <= 0 || (causal && (Gfx936 || (!UseTF32 && (D != 128 || s != 2048)))))
         return 0;
     const size_t heads = static_cast<size_t>(batch) * h;
     if constexpr(D == 64)
     {
-        if(Gfx936 || !UseTF32 || (!causal && s < 512))
+        if(Gfx936 || (!causal && s < 512))
             return 0;
         // At S=128 the packed triangle has 80 entries per row on average,
         // more than the 64 dQ slots. Keep the vector fallback on a tight budget.
@@ -166,8 +168,50 @@ int head_passes(int batch, int h, int s, size_t ds_budget, bool causal)
     for(int passes = 1; passes < original && heads / passes >= min_heads; passes *= 2)
         if(h % passes == 0 && heads / passes <= max_heads)
             return passes;
+    // With a tight scratch budget, the D64 FP32 vector kernel avoids
+    // launching many small grids to process one head at a time.
+    if constexpr(D == 64 && !UseTF32)
+        return 0;
     const size_t fallback_heads = causal ? 128 : (Gfx936 ? 192 : 96);
     return heads >= fallback_heads && h % original == 0 ? original : 0;
+}
+
+struct HeadSchedule
+{
+    int passes, heads, last_heads, batches;
+};
+
+// At S=2048 nine heads yield 576 blocks, exactly eight per CU on gfx938.
+// Keep the original scratch size and avoid a short final grid by combining
+// the tail with the preceding pass whenever both fit in the same buffer.
+template <typename Arguments>
+HeadSchedule dense_head_schedule(const Arguments& a, HeadSchedule regular)
+{
+    const auto total = static_cast<int64_t>(a.batch) * a.nhead_q;
+    if(a.seqlen_q != 2048 || total < 18 || total > std::numeric_limits<int>::max())
+        return regular;
+
+    // With grid.z=1, a flat head index must address the same data as (B,H).
+    const auto flat = [&](int batch, int head) {
+        return batch == static_cast<int64_t>(head) * a.nhead_q;
+    };
+    if(a.batch > 1 &&
+       (!flat(a.batch_stride_q, a.nhead_stride_q) || !flat(a.batch_stride_k, a.nhead_stride_k) ||
+        !flat(a.batch_stride_v, a.nhead_stride_v) || !flat(a.batch_stride_do, a.nhead_stride_do) ||
+        !flat(a.batch_stride_dq, a.nhead_stride_dq) || !flat(a.batch_stride_dk, a.nhead_stride_dk) ||
+        !flat(a.batch_stride_dv, a.nhead_stride_dv) || !flat(a.batch_stride_lsed, a.nhead_stride_lsed)))
+        return regular;
+
+    constexpr int step = 9;
+    const int capacity = regular.batches * regular.heads;
+    if(capacity < step)
+        return regular;
+    const int limit = capacity < 16 ? capacity : 16;
+    const int full  = (static_cast<int>(total) - limit + step - 1) / step;
+    const int tail  = static_cast<int>(total) - full * step;
+    if(tail < 8)
+        return regular;
+    return {full + 1, step, tail, 1};
 }
 
 // Group eight adjacent keys together so the KV stores and the four-wide
@@ -573,7 +617,7 @@ struct HeadBackward
     using Pair = Tile::Pair;
     using Acc  = Tile::Acc;
     using Mmac = ck_tile::WarpGemmAttributeMmacF32<UseTF32>;
-    static_assert(D == 128 || (D == 64 && UseTF32));
+    static_assert(D == 128 || (D == 64 && (UseTF32 || !Causal)));
 
     CK_TILE_DEVICE static float* scores(float* workspace, int s)
     {
@@ -586,13 +630,18 @@ struct HeadBackward
     // and computes dP, then dK = dS^T Q. Wave 0 sends P to wave 1.
     // Alternating LDS slots let the next tile start before both waves have
     // finished reading this tile. The barrier on the next slot protects reuse.
-    template <bool ScalarOffsets, int Parts = 1>
+    template <bool ScalarOffsets, int Parts = 1, bool Dense2048 = false, bool Prefetch = false>
     struct KV
     {
         static_assert(Parts == 1 || (D == 128 && Parts == 2 && !Causal));
+        static_assert(!Dense2048 || (!UseTF32 && !Causal && D == 128 && Parts == 1));
+        static_assert(!Prefetch || (!UseTF32 && !Causal && D == 128 && Parts == 1 && !Dense2048));
         // One TF32 wave pair on gfx938 can share Q/dO via LDS and avoid
         // issuing a second set of global loads for P and dP.
         static constexpr bool Reuse = UseTF32 && ScalarOffsets && Parts == 1;
+        // Only the small FP32 grid at S=1024 uses two 512-query reductions.
+        // TF32 also uses two parts, with a runtime sequence length.
+        static constexpr bool Split1024 = !UseTF32 && Parts == 2;
 
         CK_TILE_DEVICE static Vec read(Tile::Source src, int offset, int start)
         {
@@ -607,8 +656,9 @@ struct HeadBackward
             __shared__ Vec prob[Parts][2][2][64];
             [[maybe_unused]] __shared__ Vec inputs[2][16][D / 4 + 1];
             const int part   = Parts == 1 ? 0 : threadIdx.x / 128;
-            const int wave   = Reuse ? __builtin_amdgcn_readfirstlane(threadIdx.x / 64)
-                                     : threadIdx.x / 64 % 2;
+            const int wave   = Split1024 ? __builtin_amdgcn_readfirstlane(threadIdx.x / 64 % 2)
+                               : Reuse   ? __builtin_amdgcn_readfirstlane(threadIdx.x / 64)
+                                         : threadIdx.x / 64 % 2;
             const int lane   = threadIdx.x % 16;
             const int group  = threadIdx.x % 64 / 16;
             const int row    = (Causal ? blockIdx.y : blockIdx.x) * 32 + lane;
@@ -617,7 +667,8 @@ struct HeadBackward
             const auto y     = Tile::source(wave == 0 ? a.q.data(h) : a.dout.data(h));
             const auto z     = Tile::source(wave == 0 ? a.dout.data(h) : a.q.data(h));
             const auto stats = Tile::source(wave == 0 ? a.lse.data(h) : a.delta.data(h));
-            const auto ds    = Tile::source(scores(workspace, a.sq));
+            const int sq     = Split1024 ? 1024 : a.sq;
+            const auto ds    = Tile::source(scores(workspace, sq));
             Vec fixed[2][D / 16];
 #pragma unroll
             for(int r = 0; r < 2; ++r)
@@ -626,10 +677,10 @@ struct HeadBackward
                     fixed[r][k] = Tile::load4(x + (row + 16 * r) * D + k * 16 + 4 * group);
 
             Acc grad[2][D / 16]{};
-            const int length = a.sq / Parts;
+            const int length = sq / Parts;
             // The first visible query for this block is its first key.
             const int first = Causal ? blockIdx.y * 32 : part * length;
-            const int end   = (part + 1) * length;
+            const int end   = Dense2048 ? 2048 : (part + 1) * length;
 
             // Wave 0 loads dO and wave 1 loads Q in the layout used by
             // dV and dK. Adjacent lanes read consecutive float4s. Retain
@@ -656,7 +707,9 @@ struct HeadBackward
             Inputs next{};
             if constexpr(Reuse)
                 next = prefetch(first);
-#pragma unroll 1
+            // The fixed length allows the compiler to unroll without a tail.
+            constexpr int Unroll = Dense2048 ? 8 : (Split1024 ? 4 : 1);
+#pragma unroll Unroll
             for(int start = first; start < end; start += 16)
             {
                 const Inputs current = next;
@@ -670,6 +723,16 @@ struct HeadBackward
                     __syncthreads();
                     if(start + 16 < end)
                         next = prefetch(start + 16);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+                // On gfx938 keep score and gradient loads on opposite sides
+                // of the score GEMM. Overlap gradient reads with softmax.
+                Vec next_y[D / 16], next_z[D / 64][4];
+                if constexpr(Prefetch)
+                {
+#pragma unroll
+                    for(int k = 0; k < D / 16; ++k)
+                        next_y[k] = read(y, lane * D + group * 4 + k * 16, start);
                     __builtin_amdgcn_sched_barrier(0);
                 }
                 const int slot = start / 16 % 2;
@@ -689,8 +752,9 @@ struct HeadBackward
 #pragma unroll
                 for(int k = 0; k < D / 16; ++k)
                 {
-                    const Vec b = Reuse ? inputs[1 - wave][lane][group + k * 4]
-                                        : read(y, lane * D + group * 4 + k * 16, start);
+                    const Vec b = Reuse      ? inputs[1 - wave][lane][group + k * 4]
+                                  : Prefetch ? next_y[k]
+                                             : read(y, lane * D + group * 4 + k * 16, start);
 #pragma unroll
                     for(int j = 0; j < 4; j += 2)
 #pragma unroll
@@ -699,6 +763,15 @@ struct HeadBackward
                             const Vec f = fixed[r][k];
                             Mmac{}(score[r], Pair{f[j], f[j + 1]}, Pair{b[j], b[j + 1]});
                         }
+                }
+                if constexpr(Prefetch)
+                {
+#pragma unroll
+                    for(int t = 0; t < D / 64; ++t)
+#pragma unroll
+                        for(int j = 0; j < 4; ++j)
+                            next_z[t][j] = read(z, (group + 4 * j) * D + t * 64 + lane * 4, start);
+                    __builtin_amdgcn_sched_barrier(0);
                 }
                 if(wave == 0)
                 {
@@ -735,9 +808,12 @@ struct HeadBackward
                         for(int j = 0; j < 4; ++j)
                         {
                             weight[r][j] = ds_weight<UseTF32>(weight[r][j], score[r][j], a.scale);
-                            const int off =
-                                ds_offset<Causal>(start + group + 4 * j, row + 16 * r, a.sq);
-                            ck_tile::llvm_amdgcn_raw_buffer_store_fp32(weight[r][j], ds, off * 4, 0, 0);
+                            // Dense dS advances eight elements per query row. Keep
+                            // that wave-uniform byte offset in a scalar register.
+                            const int q = (Dense2048 ? 0 : start) + group + 4 * j;
+                            const int off = ds_offset<Causal>(q, row + 16 * r, sq);
+                            ck_tile::llvm_amdgcn_raw_buffer_store_fp32(
+                                weight[r][j], ds, off * 4, Dense2048 ? start * 8 * 4 : 0, 0);
                         }
                 }
                 else
@@ -753,8 +829,12 @@ struct HeadBackward
                     for(int j = 0; j < 4; j += 2)
                     {
                         const int off = (group + 4 * j) * D + t * 64 + lane * 4;
-                        const Vec b0 = Reuse ? current.grad[t][j] : read(z, off, start);
-                        const Vec b1 = Reuse ? current.grad[t][j + 1] : read(z, off + 4 * D, start);
+                        const Vec b0 = Reuse      ? current.grad[t][j]
+                                       : Prefetch ? next_z[t][j]
+                                                  : read(z, off, start);
+                        const Vec b1 = Reuse      ? current.grad[t][j + 1]
+                                       : Prefetch ? next_z[t][j + 1]
+                                                  : read(z, off + 4 * D, start);
 #pragma unroll
                         for(int r = 0; r < 2; ++r)
                         {
@@ -819,15 +899,19 @@ struct HeadBackward
         static constexpr int Fragments = Rows / 16;
         static constexpr int Halves    = Columns / 64;
         static constexpr bool Split    = Threads == 64 && Columns < D;
+        // At S=1024 the 32-row split kernel walks all query tiles in a
+        // column half together so adjacent blocks can reuse the same K.
+        static constexpr bool Split1024 = Split && Rows == 32;
 
         CK_TILE_DEVICE void operator()(BackwardArgs a, float* workspace, int first_head) const
         {
             const int lane  = threadIdx.x % 16;
             const int group = threadIdx.x / 16 % 4;
-            const int wave  = Split ? blockIdx.x % 2 : threadIdx.x / 64;
+            const int wave  = Split1024 ? blockIdx.x / 32 : (Split ? blockIdx.x % 2 : threadIdx.x / 64);
             const int h     = first_head + (Causal ? blockIdx.x : blockIdx.y);
-            const int tile  = Causal ? gridDim.y - 1 - blockIdx.y
-                                     : (Split ? blockIdx.x / 2 : blockIdx.x);
+            const int tile  = Causal      ? gridDim.y - 1 - blockIdx.y
+                              : Split1024 ? blockIdx.x % 32
+                                          : (Split ? blockIdx.x / 2 : blockIdx.x);
             const int row   = tile * Rows + lane;
             const auto k    = Tile::source(a.k.data(h));
             const auto ds   = Tile::source(scores(workspace, a.sq));
@@ -912,25 +996,43 @@ struct HeadBackward
     };
 
     template <typename Arch, typename Arguments>
-    static auto make(const Arguments& a, int passes)
+    static auto make(const Arguments& a, HeadSchedule schedule)
     {
         const auto args = BackwardArgs::make(a);
         auto* workspace = static_cast<float*>(a.workspace_ptr);
-        const int heads = a.nhead_q / passes;
         // In causal mode, schedule the longest tiles first across all heads
         // of a batch: increasing key order in KV, decreasing query order in Q.
         const int tiles = a.seqlen_q / 32;
-        const dim3 grid(Causal ? heads : tiles, Causal ? tiles : heads, a.batch);
-        const size_t blocks = static_cast<size_t>(grid.z) * grid.y * grid.x;
+        const size_t total_blocks = static_cast<size_t>(tiles) * a.batch * a.nhead_q;
         return [=](const ck_tile::stream_config& stream) {
-            for(int pass = 0; pass < passes; ++pass)
+            for(int pass = 0; pass < schedule.passes; ++pass)
             {
-                const int first_head = pass * heads;
+                const int first_head = pass * schedule.heads;
+                const int heads = pass + 1 == schedule.passes ? schedule.last_heads : schedule.heads;
+                const dim3 grid(Causal ? heads : tiles, Causal ? tiles : heads, schedule.batches);
+                const size_t blocks = static_cast<size_t>(grid.z) * grid.y * grid.x;
                 constexpr bool gfx938 = Arch::value == ck_tile::hcu_target_enum::gfx938;
+                if constexpr(gfx938 && !UseTF32 && !Causal && D == 128)
+                {
+                    // At eight or nine heads, unroll the fixed KV loop and reuse
+                    // K across 64 query rows without underfilling the device.
+                    if(args.sq == 2048 && (blocks == 512 || blocks == 576))
+                    {
+                        ck_tile::make_kernel<128, 1, Arch>(
+                            KV<true, 1, true>{}, grid, dim3(128), 0, args, workspace, first_head)(stream);
+                        const dim3 q_grid(grid.x / 2, grid.y, grid.z);
+                        ck_tile::make_kernel<128, 1, Arch>(
+                            Q<128, 64>{}, q_grid, dim3(128), 0, args, workspace, first_head)(stream);
+                        continue;
+                    }
+                }
                 if constexpr(gfx938 && !Causal && D == 128)
                 {
                     // Base the reduction order on the total grid, not the dS budget.
-                    if(blocks * passes <= 256 && args.sq >= 1024)
+                    if(!UseTF32 && (args.sq == 512 || args.sq == 1024) && blocks >= 1024)
+                        ck_tile::make_kernel<128, 1, Arch>(KV<true, 1, false, !UseTF32>{},
+                                                          grid, dim3(128), 0, args, workspace, first_head)(stream);
+                    else if(total_blocks <= 256 && (UseTF32 ? args.sq >= 1024 : args.sq == 1024))
                         ck_tile::make_kernel<256, 1, Arch>(
                             KV<true, 2>{}, grid, dim3(256), 0, args, workspace, first_head)(stream);
                     else
@@ -941,11 +1043,11 @@ struct HeadBackward
                     ck_tile::make_kernel<128, 1, Arch>(
                         KV<gfx938>{}, grid, dim3(128), 0, args, workspace, first_head)(stream);
 
-                if constexpr(gfx938 && UseTF32)
+                if constexpr(gfx938 && (UseTF32 || D == 64))
                 {
-                    // One wave consumes all D columns. Keep 32 rows at the
-                    // causal diagonal, reuse K across 64 rows on dense tiles.
-                    if constexpr(!Causal)
+                    // One wave consumes all D columns. FP32 keeps 32 rows
+                    // for parallelism. Dense TF32 reuses K across 64 rows.
+                    if constexpr(UseTF32 && !Causal)
                     {
                         if(args.sq >= 512)
                         {
@@ -959,9 +1061,9 @@ struct HeadBackward
                         Q<64, 32, D>{}, grid, dim3(64), 0, args, workspace, first_head)(stream);
                     continue;
                 }
-                else if constexpr(gfx938)
+                else if constexpr(gfx938 && !Causal)
                 {
-                    if(blocks <= 256 && args.sq >= 1024)
+                    if(blocks <= 256 && args.sq == 1024)
                     {
                         const dim3 q_grid(grid.x * 2, grid.y, grid.z);
                         ck_tile::make_kernel<64, 1, Arch>(
@@ -975,7 +1077,7 @@ struct HeadBackward
                         continue;
                     }
                 }
-                if constexpr(!gfx938 || !UseTF32)
+                if constexpr(!gfx938 || (!UseTF32 && D == 128))
                     ck_tile::make_kernel<128, 1, Arch>(
                         Q<>{}, grid, dim3(128), 0, args, workspace, first_head)(stream);
             }

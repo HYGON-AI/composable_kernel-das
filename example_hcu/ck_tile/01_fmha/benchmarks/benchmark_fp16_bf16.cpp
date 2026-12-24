@@ -10,11 +10,13 @@
 #include "ck_tile/host/device_memory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -28,19 +30,143 @@ float median(std::vector<float>& times)
     return (times[(times.size() - 1) / 2] + times[times.size() / 2]) * 0.5f;
 }
 
-void benchmark(const std::string& line)
+// Exercise the public API with a full allocation even for invalid strides.
+// An erroneous launch must not silently overwrite an adjacent randval row.
+void check_dropout_args(const std::string& precision)
+{
+    using ck_tile::DeviceMem;
+    constexpr int n = 4, d = 64, h = 2;
+    const int starts[] = {0, n};
+    DeviceMem offsets(sizeof(starts)), input(h * n * d * 2), output(input.GetBufferSize());
+    DeviceMem lse(h * n * sizeof(float));
+    offsets.ToDevice(starts);
+    input.SetZero();
+    std::array<uint8_t, 64> guard{}, observed{};
+    guard.fill(0xad);
+    DeviceMem random(guard.size());
+    random.ToDevice(guard.data());
+
+    fmha_fwd_traits traits{d, d, precision, true, true, false, mask_enum::no_mask,
+                           bias_enum::no_bias, true, true, quant_scale_enum::no_scale};
+    fmha_fwd_args f{};
+    f.q_ptr = f.k_ptr = f.v_ptr = input.GetDeviceBuffer();
+    f.o_ptr = output.GetDeviceBuffer();
+    f.lse_ptr = lse.GetDeviceBuffer();
+    f.seqstart_q_ptr = f.seqstart_k_ptr = offsets.GetDeviceBuffer();
+    f.batch = f.nhead_q = f.nhead_k = f.num_head_q_total = 1;
+    f.seqlen_q = f.seqlen_k = f.max_seqlen_q = f.max_seqlen_k = n;
+    f.hdim_q = f.hdim_v = d;
+    f.stride_q = f.stride_k = f.stride_v = f.stride_o = d;
+    f.nhead_stride_q = f.nhead_stride_k = f.nhead_stride_v = f.nhead_stride_o = n * d;
+    f.nhead_stride_lse = n;
+    f.scale_s = 0.125f;
+    f.p_drop = 0.22f;
+    f.s_randval = true;
+    f.rand_val_ptr = static_cast<uint8_t*>(random.GetDeviceBuffer()) + 16;
+    f.stride_randval = n;
+    f.nhead_stride_randval = n * n;
+    const auto reject = [&](fmha_fwd_args a, const char* name) {
+        const auto status = fmha_fwd(traits, a, {});
+        random.FromDevice(observed.data());
+        if(!(status < 0) || observed != guard)
+            throw std::runtime_error(precision + ": failed dropout guard: " + name);
+    };
+    auto bad = f;
+    bad.stride_randval = 1;
+    reject(bad, "overlapping rows");
+    bad.seqlen_q_ptr = static_cast<const int*>(f.seqstart_q_ptr) + 1;
+    reject(bad, "overlapping rows with padding");
+    bad = f;
+    bad.nhead_q = bad.nhead_k = bad.num_head_q_total = h;
+    bad.nhead_stride_randval = n * n - 1;
+    reject(bad, "overlapping heads");
+    bad = f;
+    bad.rand_val_ptr = nullptr;
+    reject(bad, "missing output");
+    bad = f;
+    bad.s_randval = false;
+    bad.drop_seed_offset = std::pair<const void*, const void*>{nullptr, input.GetDeviceBuffer()};
+    reject(bad, "missing device seed");
+    bad.drop_seed_offset = std::pair<const void*, const void*>{input.GetDeviceBuffer(), nullptr};
+    reject(bad, "missing device offset");
+    bad = f;
+    bad.s_randval = false;
+    for(float p : {-0.1f, 0.f, 1.f, std::numeric_limits<float>::quiet_NaN()})
+    {
+        bad.p_drop = p;
+        reject(bad, "invalid probability or disabled dropout");
+    }
+    traits.has_dropout = false;
+    bad.p_drop = f.p_drop;
+    reject(bad, "trait mismatch");
+
+    // Neither no-dropout nor replay without storage may bypass Group checks.
+    for(bool enabled : {false, true})
+    {
+        traits.has_dropout = enabled;
+        auto base = f;
+        base.p_drop = enabled ? f.p_drop : 0.f;
+        base.s_randval = false;
+        base.rand_val_ptr = nullptr;
+        base.stride_randval = base.nhead_stride_randval = 0;
+        bad = base;
+        bad.seqstart_q_ptr = nullptr;
+        reject(bad, "missing query offsets");
+        bad = base;
+        bad.seqstart_k_ptr = nullptr;
+        reject(bad, "missing key offsets");
+        bad = base;
+        bad.batch = 0;
+        reject(bad, "zero batch");
+        bad = base;
+        bad.nhead_q = 0;
+        reject(bad, "zero query heads");
+        bad = base;
+        bad.nhead_k = 0;
+        reject(bad, "zero key heads");
+        bad.nhead_k = h;
+        reject(bad, "non-integral head ratio");
+    }
+
+    // Compare both legal layouts. Also check the untouched prefix and suffix.
+    traits.has_dropout = true;
+    f.nhead_q = f.nhead_k = f.num_head_q_total = h;
+    if(fmha_fwd(traits, f, {}) < 0)
+        throw std::runtime_error(precision + ": rejected contiguous randval");
+    random.FromDevice(observed.data());
+    auto expected = guard;
+    for(int i = 0; i < n; ++i)
+        for(int j = 0; j < h; ++j)
+            std::copy_n(observed.begin() + 16 + (j * n + i) * n, n,
+                        expected.begin() + 16 + (i * h + j) * n);
+    random.ToDevice(guard.data());
+    f.stride_randval = h * n;
+    f.nhead_stride_randval = n;
+    if(fmha_fwd(traits, f, {}) < 0)
+        throw std::runtime_error(precision + ": rejected interleaved randval");
+    random.FromDevice(observed.data());
+    if(observed != expected || observed == guard)
+        throw std::runtime_error(precision + ": incorrect interleaved randval output");
+}
+
+void benchmark(const std::string& line, bool group, bool logical_lengths)
 {
     using ck_tile::DeviceMem;
     std::istringstream request(line);
     std::string precision, lengths, input_path, output_path;
     int heads, d, causal, warmup, repeat, rounds;
     float p_drop;
+    std::uint64_t seed = 142, offset = 17;
     if(!(request >> precision >> heads >> d >> causal >> p_drop >> warmup >> repeat >> rounds >> lengths >>
          std::quoted(input_path) >> std::quoted(output_path)) ||
-       !(request >> std::ws).eof() || (precision != "fp16" && precision != "bf16") ||
+       (precision != "fp16" && precision != "bf16") ||
        heads <= 0 || heads > 32 || (d != 64 && d != 128) || (causal != 0 && causal != 1) ||
        !(p_drop >= 0 && p_drop < 1) || warmup < 0 || repeat <= 0 || rounds <= 0)
         throw std::invalid_argument("Invalid packed FMHA benchmark request");
+    // Numerical regressions can override both Philox inputs without changing the timed suite.
+    if(!(request >> std::ws).eof() &&
+       (!(request >> seed >> offset) || !(request >> std::ws).eof()))
+        throw std::invalid_argument("Expected a dropout seed and offset");
     const bool dropout = p_drop > 0;
     if(dropout && (CK_TILE_FMHA_FWD_RECEIPT != 4 || CK_TILE_FMHA_BWD_RECEIPT != 4))
         throw std::invalid_argument("Build both directions with receipt 4 for dropout replay");
@@ -62,6 +188,9 @@ void benchmark(const std::string& line)
     }
 
     const int batch        = static_cast<int>(starts.size()) - 1;
+    // A single sequence has the same storage layout in Batch and Group.
+    if(!group && (batch != 1 || dropout))
+        throw std::invalid_argument("--batch expects one sequence without dropout");
     const int total        = starts.back();
     const int head_stride  = total * d;
     const auto mask        = causal ? mask_enum::mask_top_left : mask_enum::no_mask;
@@ -73,7 +202,7 @@ void benchmark(const std::string& line)
     DeviceMem lse(rows * sizeof(float)), delta(rows * sizeof(float));
     DeviceMem offsets(starts.size() * sizeof(int));
     offsets.ToDevice(starts.data());
-    const auto* seqstart = static_cast<const int*>(offsets.GetDeviceBuffer());
+    const auto* seqstart = group ? static_cast<const int*>(offsets.GetDeviceBuffer()) : nullptr;
 
     std::vector<char> buffer(bytes);
     std::ifstream input(input_path, std::ios::binary);
@@ -89,7 +218,7 @@ void benchmark(const std::string& line)
     fmha_fwd_traits traits{d,
                            d,
                            precision,
-                           true,
+                           group,
                            true,
                            false,
                            mask,
@@ -104,9 +233,13 @@ void benchmark(const std::string& line)
     f.o_ptr = o.GetDeviceBuffer();
     f.lse_ptr = lse.GetDeviceBuffer();
     f.seqstart_q_ptr = f.seqstart_k_ptr = seqstart;
+    // Explicit logical lengths select the general Group path with the same
+    // inputs and physical offsets as the packed fast path.
+    if(logical_lengths)
+        f.cu_seqlen_q_ptr = f.cu_seqlen_k_ptr = seqstart;
     f.batch = batch;
     f.seqlen_q = f.seqlen_k = total;
-    f.max_seqlen_q = longest;
+    f.max_seqlen_q = f.max_seqlen_k = longest;
     f.hdim_q = f.hdim_v = d;
     f.nhead_q = f.nhead_k = f.num_head_q_total = heads;
     f.scale_s = scale;
@@ -117,7 +250,7 @@ void benchmark(const std::string& line)
     f.window_size_left = -1;
     f.window_size_right = 0;
     f.p_drop = p_drop;
-    f.drop_seed_offset = std::pair<uint64_t, uint64_t>{142, 17};
+    f.drop_seed_offset = std::make_pair(seed, offset);
 
     fmha_bwd_launcher launcher({total,
                                 total,
@@ -129,7 +262,7 @@ void benchmark(const std::string& line)
                                 heads,
                                 heads,
                                 precision,
-                                true,
+                                group,
                                 mask,
                                 bias_enum::no_bias,
                                 false,
@@ -150,6 +283,8 @@ void benchmark(const std::string& line)
     b.dv_ptr = dv.GetDeviceBuffer();
     b.workspace_ptr = workspace.GetDeviceBuffer();
     b.seqstart_q_ptr = b.seqstart_k_ptr = seqstart;
+    b.cu_seqlen_q_ptr = f.cu_seqlen_q_ptr;
+    b.cu_seqlen_k_ptr = f.cu_seqlen_k_ptr;
     b.batch = batch;
     b.seqlen_q = b.seqlen_k = total;
     b.max_seqlen_q = b.max_seqlen_k = longest;
@@ -168,7 +303,7 @@ void benchmark(const std::string& line)
     b.p_undrop = 1.f - p_drop;
     b.drop_seed_offset = f.drop_seed_offset;
 
-    // Group kernels reset the dQ accumulator inside every timed backward iteration.
+    // Each timed backward iteration must reset dQ even when the workspace is reused.
     // Backward consumes the actual O and LSE from the preceding forward pass.
     const ck_tile::stream_config stream{nullptr, true, 0, warmup, repeat, true};
     launcher.prepare_workspace_async(b.workspace_ptr, seqstart, seqstart, stream, {});
@@ -177,10 +312,10 @@ void benchmark(const std::string& line)
     {
         const float fwd_ms = fmha_fwd(traits, f, stream);
         if(!(fwd_ms > 0))
-            throw std::runtime_error("No valid " + precision + " group forward timing");
+            throw std::runtime_error("No valid " + precision + " forward timing");
         const float bwd_ms = launcher.run(b, stream);
         if(!(bwd_ms > 0))
-            throw std::runtime_error("No valid " + precision + " group backward timing");
+            throw std::runtime_error("No valid " + precision + " backward timing");
         forward_times.push_back(fwd_ms);
         backward_times.push_back(bwd_ms);
     }
@@ -215,17 +350,29 @@ void benchmark(const std::string& line)
 
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 try
 {
     const auto arch = ck_tile::get_device_name();
     if(arch != "gfx936" && arch != "gfx938")
         throw std::runtime_error("This benchmark requires gfx936 or gfx938");
+    if(argc == 2 && std::string(argv[1]) == "--check-dropout-args")
+    {
+        check_dropout_args("fp16");
+        check_dropout_args("bf16");
+        std::cout << "PASS dropout arguments" << std::endl;
+        return 0;
+    }
+    const bool batch = argc == 2 && std::string(argv[1]) == "--batch";
+    const bool logical_lengths = argc == 2 && std::string(argv[1]) == "--logical-lengths";
+    if(argc != 1 && !batch && !logical_lengths)
+        throw std::invalid_argument(
+            "Expected no arguments, --batch, --logical-lengths or --check-dropout-args");
     std::cout << "CK " << arch << " fwd_receipt=" << CK_TILE_FMHA_FWD_RECEIPT
               << " bwd_receipt=" << CK_TILE_FMHA_BWD_RECEIPT << std::endl;
     std::string line;
     while(std::getline(std::cin, line))
-        benchmark(line);
+        benchmark(line, !batch, logical_lengths);
     return 0;
 }
 catch(const std::exception& e)

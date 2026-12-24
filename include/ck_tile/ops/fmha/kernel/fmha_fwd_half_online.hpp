@@ -79,7 +79,7 @@ struct PackedForward
             const int row = min(first + 16 * r + lane, nq - 1);
 #pragma unroll
             for(int j = 0; j < D / 16; ++j)
-                query[r][j] = load(q + size_t(row) * D + group * (D / 4) + 4 * j);
+                query[r][j] = load(q + size_t(row) * D + 16 * j + 4 * group);
         }
         // Reuse one Philox result across four 16-key steps. If requested,
         // store the entire final 64-key tile visited by qr_async.
@@ -94,20 +94,43 @@ struct PackedForward
         if constexpr(Dropout && Causal)
             if(a.drop.randval)
                 end = min(nk, (first + Rows + 63) / 64 * 64);
+        // Prime K only for nonempty sequences. Each iteration overlaps the
+        // current V loads with QK and the next K loads with softmax and PV.
+        Vec keys[D / 16];
+        auto load_keys = [&](int start) {
+            const int key = min(start + lane, nk - 1);
+#pragma unroll
+            for(int j = 0; j < D / 16; ++j)
+                keys[j] = load(k + size_t(key) * D + 16 * j + 4 * group);
+        };
+        if(end > 0)
+            load_keys(0);
         for(int start = 0; start < end; start += 16)
         {
-            const int key = min(start + lane, nk - 1);
+            // Read V in QK fragment order so the weights feed PV directly.
+            Vec values[D / 64][4];
+#pragma unroll
+            for(int t = 0; t < D / 64; ++t)
+#pragma unroll
+                for(int i = 0; i < 4; ++i)
+                    values[t][i] = load(v + size_t(min(start + group + 4 * i, nk - 1)) * D +
+                                         64 * t + 4 * lane);
+
             Acc score[R]{};
 #pragma unroll
             for(int j = 0; j < D / 16; ++j)
             {
-                const Vec kj = load(k + size_t(key) * D + group * (D / 4) + 4 * j);
+                const Vec kj = keys[j];
 #pragma unroll
                 for(int r = 0; r < R; ++r)
                     Mmac{}(score[r], query[r][j], kj);
             }
 
+            if(start + 16 < end)
+                load_keys(start + 16);
+
             Vec weights[R];
+            Vec residual[R];
 #pragma unroll
             for(int r = 0; r < R; ++r)
             {
@@ -119,14 +142,14 @@ struct PackedForward
                 for(int j = 0; j < 4; ++j)
                 {
                     const float z = start + group + 4 * j < limit
-                                        ? score[r][j] * a.scale
+                                        ? scaled_logit(score[r][j], a.scale)
                                         : -__builtin_inff();
                     score[r][j] = z;
                     mx = fmaxf(mx, z);
                 }
                 mx = fmaxf(mx, __shfl_xor(mx, 16, 64));
                 mx = fmaxf(mx, __shfl_xor(mx, 32, 64));
-                const float alpha = exp2f(top[r] - mx);
+                const float alpha = exp2f((top[r] - mx) * 1.44269504f);
                 top[r] = mx;
                 [[maybe_unused]] DropoutRng::Bytes bytes{};
                 if constexpr(Dropout)
@@ -139,18 +162,24 @@ struct PackedForward
 #pragma unroll
                 for(int j = 0; j < 4; ++j)
                 {
-                    const float p = exp2f(score[r][j] - mx);
+                    const float p = exp2f((score[r][j] - mx) * 1.44269504f);
                     sum += p;
-                    float weight = p;
+                    // Scale before either FP16 conversion, including the residual.
+                    // The largest unnormalized probability is one.
+                    float weight = p * kDropoutWeightScale<T>;
                     if constexpr(Dropout)
                     {
-                        weight = bytes[j] <= a.drop.args.threshold ? p * a.drop.args.inv_keep : 0.f;
+                        weight = bytes[j] <= a.drop.args.threshold ? weight : 0.f;
                         const int col = start + group + 4 * j;
                         if(a.drop.randval && row < nq && col < nk)
                             a.drop.randval[size_t(head) * a.drop.head_stride +
                                            size_t(qb + row) * a.drop.stride + col] = bytes[j];
                     }
                     weights[r][j] = ck_tile::type_convert<T>(weight);
+                    // Nearby weights can round to the same value even without
+                    // dropout. Reuse V for the low part before cancellation.
+                    residual[r][j] = ck_tile::type_convert<T>(
+                        weight - ck_tile::type_convert<float>(weights[r][j]));
                 }
                 // The running maximum is common to the four lanes. Reduce
                 // their partial denominators only after the last key block.
@@ -160,22 +189,20 @@ struct PackedForward
                     out[r][j] *= alpha;
             }
 
-            // Read V in QK fragment order so the weights feed PV directly.
 #pragma unroll
             for(int t = 0; t < D / 64; ++t)
             {
-                Vec value[4];
-#pragma unroll
-                for(int i = 0; i < 4; ++i)
-                    value[i] = load(v + size_t(min(start + group + 4 * i, nk - 1)) * D +
-                                    64 * t + 4 * lane);
+                const auto& value = values[t];
 #pragma unroll
                 for(int j = 0; j < 4; ++j)
                 {
                     const Vec column{value[0][j], value[1][j], value[2][j], value[3][j]};
 #pragma unroll
                     for(int r = 0; r < R; ++r)
+                    {
                         Mmac{}(out[r][4 * t + j], weights[r], column);
+                        Mmac{}(out[r][4 * t + j], residual[r], column);
+                    }
                 }
             }
         }
@@ -190,8 +217,12 @@ struct PackedForward
                 continue;
             if(group == 0)
                 a.lse[size_t(head) * a.lh + qb + row] =
-                    sum > 0 ? top[r] * 0.69314718056f + logf(sum) : -__builtin_inff();
-            const float inv = sum > 0 ? 1.f / sum : 0.f;
+                    sum > 0 ? top[r] + logf(sum) : -__builtin_inff();
+            // Apply inverted dropout after the FP32 reduction. The reciprocal
+            // keep probability can exceed the FP16 range before normalization.
+            float inv = sum > 0 ? (1.f / kDropoutWeightScale<T>) / sum : 0.f;
+            if constexpr(Dropout)
+                inv *= a.drop.args.inv_keep;
 #pragma unroll
             for(int t = 0; t < D / 64; ++t)
 #pragma unroll
@@ -215,18 +246,9 @@ struct PackedForward
                         static_cast<float*>(a.lse_ptr), static_cast<const int*>(a.seqstart_q_ptr),
                         static_cast<const int*>(a.seqstart_k_ptr), a.nhead_stride_q,
                         a.nhead_stride_k, a.nhead_stride_v, a.nhead_stride_o, a.nhead_stride_lse,
-                        a.scale_s * 1.44269504089f, {}};
+                        a.scale_s, {}};
         if constexpr(Dropout)
         {
-            if(a.drop_seed_offset.index() == 1)
-            {
-                const auto& pair = std::get<1>(a.drop_seed_offset);
-                if(!pair.first || !pair.second)
-                    return -1;
-            }
-            if(a.s_randval && (!a.rand_val_ptr || a.stride_randval <= 0 ||
-                               (a.nhead_q > 1 && a.nhead_stride_randval <= 0)))
-                return -1;
             args.drop = {DropoutArgs::make(a),
                          a.s_randval ? static_cast<uint8_t*>(a.rand_val_ptr) : nullptr,
                          a.stride_randval, a.nhead_stride_randval};
@@ -263,8 +285,7 @@ float dispatch_forward(const ck_tile::stream_config& s, const Arguments& a, Fall
        a.stride_q == D && a.stride_k == D && a.stride_v == D && a.stride_o == D &&
        a.seqstart_q_ptr && a.seqstart_k_ptr && !a.seqlen_q_ptr && !a.seqlen_k_ptr &&
        !a.cu_seqlen_q_ptr && !a.cu_seqlen_k_ptr && a.max_seqlen_q > 0 && a.lse_ptr &&
-       !a.sink_ptr && a.sink_size == 0 &&
-       a.p_drop >= 0 && a.p_drop < 1 && Trait::kHasDropout == (a.p_drop > 0))
+       !a.sink_ptr && a.sink_size == 0)
         return forward<D, bf16, Arch, Trait::kHasDropout>(s, a, causal);
     return fallback(s, a);
 }

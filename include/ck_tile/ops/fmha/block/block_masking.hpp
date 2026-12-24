@@ -188,6 +188,39 @@ struct GenericAttentionMask
         }
     }
 
+    // SplitKV partitions the logical key extent, then intersects each split
+    // with the tile range allowed by this query block's mask.
+    template <index_t TileHeight, index_t TileWidth>
+    CK_TILE_HOST_DEVICE constexpr auto GetTileRangeAlongX(index_t i_y,
+                                                          number<TileHeight> height,
+                                                          number<TileWidth> width,
+                                                          index_t num_splits,
+                                                          index_t i_split) const
+    {
+        const auto [start, end]   = GetTileRangeAlongX(i_y, height, width);
+        const index_t split_size  = ck_tile::max(1, integer_divide_ceil(x_total, num_splits));
+        const index_t split_start = i_split * split_size;
+        const index_t split_end   = ck_tile::min(x_total, split_start + split_size);
+        return ck_tile::make_tuple(ck_tile::max(start, split_start), ck_tile::min(end, split_end));
+    }
+
+    template <index_t TileHeight, index_t TileWidth>
+    CK_TILE_HOST_DEVICE constexpr auto GetSinkTileRangeAlongX(index_t i_y,
+                                                              number<TileHeight> height,
+                                                              number<TileWidth> width,
+                                                              index_t num_splits,
+                                                              index_t i_split) const
+    {
+        const auto [prefix, start, end] = GetSinkTileRangeAlongX(i_y, height, width);
+        const index_t split_size  = ck_tile::max(1, integer_divide_ceil(x_total, num_splits));
+        const index_t split_start = i_split * split_size;
+        const index_t split_end   = ck_tile::min(x_total, split_start + split_size);
+        // A disjoint sink prefix is processed only by the first active split.
+        return ck_tile::make_tuple(split_start <= start && start < split_end ? prefix : 0,
+                                   ck_tile::max(start, split_start),
+                                   ck_tile::min(end, split_end));
+    }
+
     // to get the loop length along Y axis, return index:[start, end), end-start=length
     // use this if need loop over Y axis tile by tile (like q-seqlen loopover)
     // TODO: y_end still could be negative, so end-start could be negative(need check)
@@ -318,6 +351,7 @@ struct GenericAttentionMask
         }
     }
 
+    CK_TILE_HOST_DEVICE constexpr index_t GetKeyLength() const { return x_total; }
     private:
     index_t y, x, sink;
     index_t y_total, x_total;
@@ -453,20 +487,14 @@ struct SimplifiedGenericAttentionMask
                                                               index_t num_splits,
                                                               index_t i_split) const
     {
-        auto [origin_start, origin_end] = GetTileRangeAlongX(i_y, height, width);
-        const index_t x_per_split       = ck_tile::max(1, integer_divide_ceil(x_total, num_splits));
-        const index_t split_start       = x_per_split * i_split;                            // 128
-        const index_t split_end         = ck_tile::min(x_total, split_start + x_per_split); // 256
-        const index_t sink_seq_end      = sink > 0 ? ((sink + width - 1) / width) * width : 0;
-        const index_t start             = ck_tile::max(origin_start, split_start);
-        const index_t end               = ck_tile::min(origin_end, split_end);
-        const bool is_first_intersecting_split =
-            (split_start <= origin_start && split_end >= origin_start);
-        const bool sink_in_range = (sink_seq_end <= start);
-
-        const index_t sink_offset =
-            (is_first_intersecting_split && sink_in_range) ? sink_seq_end : 0;
-        return ck_tile::make_tuple(sink_offset, start, end);
+        const auto [prefix, start, end] = GetSinkTileRangeAlongX(i_y, height, width);
+        const index_t split_size  = ck_tile::max(1, integer_divide_ceil(x_total, num_splits));
+        const index_t split_start = i_split * split_size;
+        const index_t split_end   = ck_tile::min(x_total, split_start + split_size);
+        // A disjoint sink prefix is processed only by the first active split.
+        return ck_tile::make_tuple(split_start <= start && start < split_end ? prefix : 0,
+                                   ck_tile::max(start, split_start),
+                                   ck_tile::min(end, split_end));
     }
 
     // to get the loop length along Y axis, return index:[start, end), end-start=length
@@ -562,6 +590,7 @@ struct SimplifiedGenericAttentionMask
         }
     }
 
+    CK_TILE_HOST_DEVICE constexpr index_t GetKeyLength() const { return x_total; }
     private:
     index_t y, x, sink;
     index_t y_total, x_total;
@@ -748,6 +777,7 @@ struct SimplifiedRatioAttentionMask
         }
     }
 
+    CK_TILE_HOST_DEVICE constexpr index_t GetKeyLength() const { return x_total; }
     private:
     index_t y, x;
     index_t y_total, x_total;

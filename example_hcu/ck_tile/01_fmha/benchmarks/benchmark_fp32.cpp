@@ -9,12 +9,15 @@
 #undef FmhaMasks
 #include "ck_tile/host/device_memory.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -28,7 +31,8 @@ void benchmark(int batch,
                int repeat,
                int rounds,
                const char* path,
-               const std::string& precision)
+               const std::string& precision,
+               float p_drop = 0)
 {
     using ck_tile::DeviceMem;
     const auto mask         = causal ? mask_enum::mask_top_left : mask_enum::no_mask;
@@ -42,11 +46,23 @@ void benchmark(int batch,
     DeviceMem q(bytes), k(bytes), v(bytes), o(bytes);
     DeviceMem lse(rows * sizeof(float)), delta(rows * sizeof(float));
     std::vector<float> buffer(rows * d);
-    for(auto* tensor : {&q, &k, &v, &dout})
+    const bool check_dropout = p_drop > 0;
+    if(check_dropout)
     {
-        if(!std::cin.read(reinterpret_cast<char*>(buffer.data()), bytes))
-            throw std::runtime_error("Incomplete Q/K/V/dO input");
-        tensor->ToDevice(buffer.data());
+        // Uniform attention and V=1 give E[O]=1 independently of the random-byte replay.
+        q.SetZero();
+        k.SetZero();
+        std::fill(buffer.begin(), buffer.end(), 1.0f);
+        v.ToDevice(buffer.data());
+    }
+    else
+    {
+        for(auto* tensor : {&q, &k, &v, &dout})
+        {
+            if(!std::cin.read(reinterpret_cast<char*>(buffer.data()), bytes))
+                throw std::runtime_error("Incomplete Q/K/V/dO input");
+            tensor->ToDevice(buffer.data());
+        }
     }
     for(auto* tensor : {&dq, &dk, &dv, &delta})
         tensor->SetZero();
@@ -60,9 +76,15 @@ void benchmark(int batch,
                            mask,
                            bias_enum::no_bias,
                            true,
-                           false,
+                           check_dropout,
                            quant_scale_enum::no_scale};
     fmha_fwd_args f{};
+    if(check_dropout)
+    {
+        f.p_drop           = p_drop;
+        f.num_head_q_total = heads;
+        f.drop_seed_offset = std::make_pair(uint64_t{123456}, uint64_t{0});
+    }
     f.q_ptr    = q.GetDeviceBuffer();
     f.k_ptr    = k.GetDeviceBuffer();
     f.v_ptr    = v.GetDeviceBuffer();
@@ -88,6 +110,27 @@ void benchmark(int batch,
     if(fmha_fwd(traits, f, stream) < 0)
         throw std::runtime_error("No matching " + precision + " forward kernel");
     HIP_CHECK_ERROR(hipDeviceSynchronize());
+
+    if(check_dropout)
+    {
+        o.FromDevice(buffer.data());
+        // The D columns share one dropout mask. Count each of the rows*S decisions once.
+        double sum = 0;
+        float peak = 0;
+        for(std::size_t row = 0; row < rows; ++row)
+        {
+            sum += buffer[row * d];
+            peak = std::max(peak, buffer[row * d]);
+        }
+        const double mean = sum / rows;
+        const double se   = std::sqrt(p_drop / ((1.0 - p_drop) * rows * s));
+        std::cout << "\n" << precision << " p_drop=" << p_drop << " mean=" << mean
+                  << " expected=1 stderr=" << se << '\n';
+        // Allow six standard errors plus TF32 rounding. A skipped dropout would give O=1 everywhere.
+        if(!std::isfinite(mean) || std::abs(mean - 1.0) > 6 * se + 0.002 || peak <= 1.0f)
+            throw std::runtime_error("Invalid dropout sampling");
+        return;
+    }
 
     fmha_bwd_launcher launcher({s,
                                 s,
@@ -171,11 +214,22 @@ void benchmark(int batch,
 int main(int argc, char** argv)
 try
 {
-    if(argc != 10 && argc != 11)
-        throw std::invalid_argument("Expected B H S D causal warmup repeat rounds output_file [fp32|tf32]");
-    const std::string precision = argc == 11 ? argv[10] : "fp32";
+    const bool check_dropout = argc == 3 && std::string(argv[1]) == "--check-dropout";
+    if(!check_dropout && argc != 10 && argc != 11)
+        throw std::invalid_argument("Expected B H S D causal warmup repeat rounds output_file "
+                                    "[fp32|tf32] or --check-dropout fp32|tf32");
+    const std::string precision = check_dropout ? argv[2] : (argc == 11 ? argv[10] : "fp32");
     if(precision != "fp32" && precision != "tf32")
         throw std::invalid_argument("Expected fp32 or tf32");
+    const auto arch = ck_tile::get_device_name();
+    if(arch != "gfx936" && arch != "gfx938")
+        throw std::runtime_error("This benchmark requires gfx936 or gfx938");
+    if(check_dropout)
+    {
+        for(float p_drop : {0.5f, 0.99f, 0.99999f})
+            benchmark(8, 2, 1024, 64, false, 0, 1, 1, nullptr, precision, p_drop);
+        return 0;
+    }
     const int batch = std::stoi(argv[1]), heads = std::stoi(argv[2]), s = std::stoi(argv[3]),
               d = std::stoi(argv[4]), causal = std::stoi(argv[5]), warmup = std::stoi(argv[6]),
               repeat = std::stoi(argv[7]), rounds = std::stoi(argv[8]);
@@ -183,9 +237,6 @@ try
        (d != 64 && d != 128) || (causal != 0 && causal != 1) || warmup < 0 || repeat <= 0 ||
        rounds <= 0)
         throw std::invalid_argument("Invalid FMHA benchmark parameters");
-    const auto arch = ck_tile::get_device_name();
-    if(arch != "gfx936" && arch != "gfx938")
-        throw std::runtime_error("This benchmark requires gfx936 or gfx938");
     benchmark(batch, heads, s, d, causal != 0, warmup, repeat, rounds, argv[9], precision);
     return 0;
 }

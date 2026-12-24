@@ -245,14 +245,19 @@ fmha_bwd_launcher::fmha_bwd_launcher(const fmha_bwd_traits& t, [[maybe_unused]] 
 }}
 
 
-// Prefer to use launcher. Leave fmha_bwd here for backward compatibility.
-template <>
-float fmha_bwd<2>(const fmha_bwd_traits& t, [[maybe_unused]] fmha_bwd_args a,
-                  [[maybe_unused]] const ck_tile::stream_config& s){{
+float fmha_bwd_dispatch(const fmha_bwd_traits& t, [[maybe_unused]] fmha_bwd_args a,
+                        [[maybe_unused]] const ck_tile::stream_config& s,
+                        [[maybe_unused]] uint8_t* debug_d_recomputed){{
     [[maybe_unused]] const std::string device_name = ck_tile::get_device_name();
     float r = -1;
 {F_dispatch}
     return r;
+}}
+
+// Keep the original entry point and the layout of fmha_bwd_args.
+template <>
+float fmha_bwd<2>(const fmha_bwd_traits& t, fmha_bwd_args a, const ck_tile::stream_config& s){{
+    return fmha_bwd_dispatch(t, a, s, nullptr);
 }}
 """
 
@@ -274,7 +279,7 @@ FMHA_BWD_API_INNER_DISPATCH_COMMON = """{F_if}((t.is_group_mode == {F_mode}) && 
     using convert_dq_trait_ = fmha_bwd_convert_dq_traits_<{F_hdim}, {F_dtype}, {F_mode}, {F_spad1d}, ({F_dpad} > 0), {F_deterministic}>;
 """
 FMHA_BWD_API_INNER_DISPATCH_RUN = """
-    r = fmha_bwd_<dot_do_o_trait_, dq_dk_dv_trait_, std::conditional_t<{F_convert_dq_enabled}, convert_dq_trait_, void>, {F_arch.tag}>(s, a);
+    r = fmha_bwd_<dot_do_o_trait_, dq_dk_dv_trait_, std::conditional_t<{F_convert_dq_enabled}, convert_dq_trait_, void>, {F_arch.tag}>(s, a, 0, debug_d_recomputed);
     return r;
 }}
 """
@@ -357,7 +362,9 @@ class FmhaBwdDQDKDVKernel:
         # the window bounds from the run arguments. Both t: and b: may have a
         # finite left edge. Preserve the distinct API traits for mc and mg.
         pipeline_mask = f"fmha_mask_{self.F_idx}"
-        if self.F_arch.name in HCU_FP32_TARGETS and self.F_dtype in HCU_FLOAT_MODES and self.F_mask == "causal":
+        if (self.F_arch.needs_window_mask(self.F_dtype, self.F_mask)
+                or (self.F_arch.name in HCU_FP32_TARGETS and self.F_dtype in HCU_FLOAT_MODES
+                    and self.F_mask == "causal")):
             pipeline_mask = get_mask_map(self.mask_impl)["generic"]
         return FMHA_BWD_KERNEL_HEADER + FMHA_BWD_DQ_DK_DV_KERNEL_BODY.format(
             F_idx=self.F_idx,
@@ -484,7 +491,6 @@ class KernelComponentFactoryBase:
         dpad: int,
         dvpad: int,
         deterministic: str,
-        receipt: int = 0,
     ) -> bool:
         return dropout == "no" or dropout.startswith("dropout_wg")
 
@@ -581,7 +587,6 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
         dpad: int,
         dvpad: int,
         deterministic: str,
-        receipt: int = 0,
     ) -> bool:
         if dtype == "fp32":
             return (cls.arch.name in HCU_FP32_TARGETS and tr_load == "f" and dpad == dvpad
@@ -589,7 +594,8 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
         # Packed sequences require padded 1D kernels even when the total is aligned.
         group = (mode == "group" and cls.arch.name in ("gfx936", "gfx938")
                  and dtype in ("fp16", "bf16") and spad1d == "t")
-        #   - mask: s_no / s_mask（simplified mask，含 causal top-left/bottom-right）
+        # Both mask implementations use the same Batch/Group and receipt rules.
+        # gfx946 retains its original simplified-only backward path.
         #   - dropout: receipt 3 从 FWD randval 缓冲读取，集成 receipt 重放 seed/offset。
         #   - spad1d: f / t，t 覆盖 seqlen_q % 64 != 0（dot_do_o/convert_dq 1D kernel）
         #   - dpad/dvpad: (0,0)/(8,8)/(1,1)，与 FWD 一致覆盖 head_dim <= 128
@@ -599,9 +605,8 @@ class KernelComponentFactoryGfx936(KernelComponentFactoryGfx9):
             dtype in ["fp16", "bf16", "bf16_fp32kv"]
             and tr_load == "f"
             and (mode == "batch" or group)
-            # Match the two mask variants emitted by HCU PyTorch group FWD.
             and (mask in ("s_no", "s_mask") or
-                 (group and receipt == 4 and mask in ("no", "causal")))
+                 (cls.arch.name in ("gfx936", "gfx938") and mask in ("no", "causal", "generic")))
             and bias == "no"
             and dbias == "f"
             and dropout in ["no", "dropout_ld", "dropout_ld_storerandval",
@@ -1040,6 +1045,8 @@ class FmhaBwdApiTrait:
     @property
     def extra_cond(self) -> str:
         conditions = []
+        if self.dtype not in HCU_FLOAT_MODES:
+            conditions.append("!t.has_sink_grad")
         if self.tr_load == "t" and self.tile.max_seq_q == 0 and self.tile.F_bn0 == 128 and self.tile.F_bhdq == 128:
             conditions.append(
                 "t.max_seqlen_k <= 256" if self.mode == "group" else "t.seqlen_k <= 256"
@@ -1309,7 +1316,6 @@ def get_bwd_blobs(
                 dpad,
                 dvpad,
                 deterministic,
-                receipt=receipt,
             ):
                 continue
             t = FmhaBwdApiTrait(
@@ -1402,7 +1408,7 @@ def get_bwd_blobs(
                 cond &= mode == "batch"
                 cond &= bias == "no"
                 cond &= dropout == "no"
-                cond &= mask == "s_no"
+                cond &= mask in ("s_no", "no")
                 cond &= deterministic == "f"
                 if not cond:
                     continue
