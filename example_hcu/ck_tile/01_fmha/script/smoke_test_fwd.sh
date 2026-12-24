@@ -2,7 +2,7 @@
 # Copyright (c) Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
 
-# TODO: run this script from CK root or build directory
+# Run from the build directory containing bin/tile_example_fmha_fwd.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd $(dirname "${BASH_SOURCE[0]}") && pwd)
@@ -165,7 +165,7 @@ run_padding_smoke_tests() {
 }
 
 run_padding_basic_boundary_tests() {
-    # Basic padding and boundary tests (reference: smoke_test_fwd_pad.sh)
+    # Basic padding and boundary tests
     local prec
     local perm
 

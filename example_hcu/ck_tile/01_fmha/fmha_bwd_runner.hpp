@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <ostream>
 #include <sstream>
 #include <string>
@@ -96,13 +97,18 @@ bwd_result fmha_bwd_run(mode_enum mode,
                         const ck_tile::stream_config& stream_config,
                         std::optional<std::string> json = std::nullopt,
                         std::string sink_regime = "sensitive",
-                        bool store_randval = true,
+                        std::optional<bool> store_randval = std::nullopt,
                         bool use_tf32 = false)
 {
     // TF32 changes GEMM operands only. Storage and accumulators stay FP32.
     constexpr bool is_fp32 = std::is_same_v<DataTypeConfig, FmhaBwdFp32>;
     if(use_tf32 && !is_fp32)
         return bwd_result::invalid_args;
+    if(sink_grad && !is_fp32)
+    {
+        std::cerr << "Sink gradients are only supported for FP32/TF32 backward.\n";
+        return bwd_result::invalid_args;
+    }
     const std::string data_type = [&]() {
         if constexpr(std::is_same_v<DataTypeConfig, FmhaBwdFp32>)
             return use_tf32 ? "tf32" : "fp32";
@@ -188,10 +194,10 @@ bwd_result fmha_bwd_run(mode_enum mode,
         uint8_t(std::floor(p_undrop * std::numeric_limits<uint8_t>::max()));
     float rp_undrop = 1.0 / p_undrop;
 
-    // Replay can be checked against the CPU gradients without materializing the mask.
-    const bool s_randval = p_drop > 0.0f && do_validation && (!is_fp32 || store_randval);
-    const bool need_randval = is_fp32 ? s_randval : p_drop > 0.0f;
-
+    const auto arch = ck_tile::get_hcu_target_enum();
+    const bool replay_hcu = arch == ck_tile::hcu_target_enum::gfx936 ||
+                            arch == ck_tile::hcu_target_enum::gfx938;
+    const bool hcu_half = !is_fp32 && replay_hcu;
     const auto seqstart_q_host =
         (use_qpadding ? to_seqstarts(seqlen_qpads) : to_seqstarts(seqlen_qs));
     const auto seqstart_k_host =
@@ -241,9 +247,9 @@ bwd_result fmha_bwd_run(mode_enum mode,
             }
 
             flop += nhead * (static_cast<std::size_t>(3) * static_cast<std::size_t>(2) *
-                                 real_seqlen_q * real_seqlen_k * hdim_q + // Q@K/dS^T@Q^T/dS@K^T
+                                 real_seqlen_q * real_seqlen_k * hdim_q + // Q@K^T, dS^T@Q, dS@K
                              static_cast<std::size_t>(2) * static_cast<std::size_t>(2) *
-                                 real_seqlen_q * real_seqlen_k * hdim_v); // dO@V/P^T@dO^T
+                                 real_seqlen_q * real_seqlen_k * hdim_v); // dO@V^T, P^T@dO
 
             num_byte += nhead * (sizeof(QDataType) * real_seqlen_q * hdim_q +
                                  sizeof(KDataType) * real_seqlen_k * hdim_q +
@@ -274,6 +280,59 @@ bwd_result fmha_bwd_run(mode_enum mode,
         (mode == mode_enum::batch ? seqlen_qs[0] : seqstart_q_host.back());
     const ck_tile::index_t shape_seqlen_k =
         (mode == mode_enum::batch ? seqlen_ks[0] : seqstart_k_host.back());
+
+    const auto t0_launcher = std::chrono::high_resolution_clock::now();
+    fmha_bwd_traits traits{
+        shape_seqlen_q,
+        shape_seqlen_k,
+        batch,
+        max_seqlen_q,
+        max_seqlen_k,
+        hdim_q,
+        hdim_v,
+        nhead,
+        nhead_k,
+        data_type,
+        mode == mode_enum::group,
+        mask.type,
+        bias.type,
+        use_dbias,
+        p_drop > 0.0f,
+        p_drop > 0.0f && do_validation && store_randval.value_or(true),
+        deterministic,
+        sink_grad,
+    };
+
+    // Probe the generated instances. Some builds only provide replay without
+    // storing random bytes. Honor an explicit request for a particular policy.
+    using Policy = fmha_bwd_launcher::dropout_policy;
+    std::optional<fmha_bwd_launcher> selected(std::in_place, traits);
+    if(traits.is_store_randval && selected->dropout() == Policy::none)
+    {
+        if(store_randval.has_value())
+        {
+            std::cerr << "No matching backward instance stores random bytes. Try -s_randval=0.\n";
+            return bwd_result::no_instance;
+        }
+        traits.is_store_randval = false;
+        selected.emplace(traits);
+    }
+    auto& launcher          = *selected;
+    const bool s_randval    = traits.is_store_randval;
+    const auto threshold = replay_hcu ? ck_tile::DropoutThreshold::make(p_undrop)
+                                      : ck_tile::DropoutThreshold{};
+    const bool load_randval = launcher.dropout() == Policy::load;
+    const bool need_randval = s_randval || load_randval;
+    const auto randval_strides =
+        get_randval_strides(need_randval, shape_batch, nhead, shape_seqlen_q, max_seqlen_k);
+    if(!randval_strides)
+    {
+        std::cerr << "Randval strides exceed the 32-bit index range\n";
+        return bwd_result::invalid_args;
+    }
+    const auto t1_launcher = std::chrono::high_resolution_clock::now();
+    const double launcher_ctor_ms =
+        std::chrono::duration<double, std::milli>(t1_launcher - t0_launcher).count();
 
     ck_tile::HostTensor<QDataType> q_host(
         get_lengths(i_perm, shape_batch, nhead, shape_seqlen_q, hdim_q));
@@ -348,6 +407,15 @@ bwd_result fmha_bwd_run(mode_enum mode,
         if(std::strcmp(debug_dump_env, "dqout") == 0) return 23;
         return 0;
     }();
+    // The diagnostic buffer has shape [Q,K]. K/V and transpose dumps use
+    // key indices on its first axis, including in the CPU comparison.
+    const bool key_rows = debug_dump_mode == 6 || (debug_dump_mode >= 15 && debug_dump_mode <= 19) ||
+                          debug_dump_mode == 21 || debug_dump_mode == 22;
+    if(key_rows && seqlen_qs != seqlen_ks)
+    {
+        std::cerr << "K/V and transpose dumps require equal Q and K lengths per sequence.\n";
+        return bwd_result::invalid_args;
+    }
     ck_tile::HostTensor<QGradDataType> dq_host(
         get_lengths(i_perm, shape_batch, nhead, shape_seqlen_q, hdim_q));
     ck_tile::HostTensor<KGradDataType> dk_host(
@@ -356,8 +424,16 @@ bwd_result fmha_bwd_run(mode_enum mode,
         get_lengths(i_perm, shape_batch, nhead, shape_seqlen_k, hdim_v));
     ck_tile::HostTensor<OGradDataType> do_host(
         get_lengths(o_perm, shape_batch, nhead, shape_seqlen_q, hdim_v));
+    const bool need_dbias = use_dbias || debug_dump_mode != 0;
+    const auto dbias_strides = get_randval_strides(
+        need_dbias, shape_batch, nhead, shape_seqlen_q, max_seqlen_k, i_perm ? 1 : nhead);
+    if(!dbias_strides)
+    {
+        std::cerr << "dBias or diagnostic strides exceed the 32-bit index range\n";
+        return bwd_result::invalid_args;
+    }
     ck_tile::HostTensor<BiasGradDataType> dbias_host(
-        (use_dbias || debug_dump_mode != 0)
+        need_dbias
             ? get_lengths(i_perm, shape_batch, nhead, shape_seqlen_q, max_seqlen_k)
             : std::array<ck_tile::index_t, 4>{1, 1, 1, 1} /* dummy shape for simplifying code */);
     ck_tile::HostTensor<LSEDataType> d_sink_host(sink_grad ? std::array<ck_tile::index_t, 1>{nhead}
@@ -418,16 +494,17 @@ bwd_result fmha_bwd_run(mode_enum mode,
         }
     }
 
-    // FP32 replays Philox in the kernel. Only load-based kernels take a random input.
-    if(!is_fp32 && p_drop > 0.0f)
+    if(load_randval && mode == mode_enum::batch)
     {
         randval_host.ForEach([&](auto& self, const auto& idx) {
-            self(idx) = static_cast<RandValOutputDataType>(
-                ck_tile::LogicalDropoutRandomGenerator::randval(drop_seed,
-                                                                drop_offset,
-                                                                idx[0] * nhead + idx[1],
-                                                                idx[2],
-                                                                idx[3]));
+            const auto bh = idx[0] * nhead + idx[1];
+            const auto byte = replay_hcu
+                                  ? ck_tile::reference_hcu_dropout_randval(
+                                        bh, idx[2], idx[3], drop_seed, drop_offset,
+                                        hcu_half && arch == ck_tile::hcu_target_enum::gfx938, threshold)
+                                  : ck_tile::LogicalDropoutRandomGenerator::randval(
+                                        drop_seed, drop_offset, bh, idx[2], idx[3]);
+            self(idx) = static_cast<RandValOutputDataType>(byte);
         });
     }
 
@@ -455,30 +532,6 @@ bwd_result fmha_bwd_run(mode_enum mode,
     ck_tile::DeviceMem drop_seed_buf(drop_prefs ? sizeof(uint64_t) : 0);
     ck_tile::DeviceMem drop_offset_buf(drop_prefs ? sizeof(uint64_t) : 0);
     ck_tile::DeviceMem alibi_slope_buf(alibi_slope_host.get_element_space_size_in_bytes());
-    const auto t0_launcher = std::chrono::high_resolution_clock::now();
-    fmha_bwd_launcher launcher(fmha_bwd_traits{
-        shape_seqlen_q,
-        shape_seqlen_k,
-        batch,
-        max_seqlen_q,
-        max_seqlen_k,
-        hdim_q,
-        hdim_v,
-        nhead,
-        nhead_k,
-        data_type,
-        mode == mode_enum::group,
-        mask.type,
-        bias.type,
-        use_dbias,
-        p_drop > 0.0f,
-        s_randval,
-        deterministic,
-        sink_grad,
-    });
-    const auto t1_launcher = std::chrono::high_resolution_clock::now();
-    const double launcher_ctor_ms =
-        std::chrono::duration<double, std::milli>(t1_launcher - t0_launcher).count();
     const size_t ws_size = launcher.workspace_size;
     ck_tile::DeviceMem ws_buf(ws_size);
 
@@ -513,7 +566,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
     bias_buf.ToDevice(bias_host.data());
     do_buf.ToDevice(do_host.data());
     
-    if(!is_fp32 && p_drop > 0.0f)
+    if(load_randval && mode == mode_enum::batch)
     {
         randval_buf.ToDevice(randval_host.data());
     }
@@ -566,11 +619,12 @@ bwd_result fmha_bwd_run(mode_enum mode,
         const ck_tile::index_t stride_v       = (i_perm ? hdim_v : nhead_k * hdim_v);
         const ck_tile::index_t stride_bias    = (i_perm ? max_seqlen_k : bias_heads * max_seqlen_k);
         const ck_tile::index_t stride_o       = (o_perm ? hdim_v : nhead * hdim_v);
-        const ck_tile::index_t stride_randval = (max_seqlen_k);
+        const ck_tile::index_t stride_randval = need_randval ? max_seqlen_k : 0;
         const ck_tile::index_t stride_do      = (o_perm ? hdim_v : nhead * hdim_v);
         const ck_tile::index_t stride_dk      = (i_perm ? hdim_q : nhead * hdim_q);
         const ck_tile::index_t stride_dv      = (i_perm ? hdim_v : nhead * hdim_v);
-        const ck_tile::index_t stride_dbias   = (i_perm ? max_seqlen_k : nhead * max_seqlen_k);
+        const ck_tile::index_t stride_dbias =
+            need_dbias ? (i_perm ? max_seqlen_k : nhead * max_seqlen_k) : 0;
         // setup nhead_stride_* arguments
         const ck_tile::index_t nhead_stride_q       = (i_perm ? shape_seqlen_q * hdim_q : hdim_q);
         const ck_tile::index_t nhead_stride_k       = (i_perm ? shape_seqlen_k * hdim_q : hdim_q);
@@ -578,11 +632,11 @@ bwd_result fmha_bwd_run(mode_enum mode,
         const ck_tile::index_t nhead_stride_bias =
             bias_heads == 1 ? 0 : (i_perm ? shape_seqlen_q * max_seqlen_k : max_seqlen_k);
         const ck_tile::index_t nhead_stride_o       = (o_perm ? shape_seqlen_q * hdim_v : hdim_v);
-        const ck_tile::index_t nhead_stride_randval = (shape_seqlen_q * max_seqlen_k);
+        const ck_tile::index_t nhead_stride_randval = randval_strides->head;
         const ck_tile::index_t nhead_stride_do      = (o_perm ? shape_seqlen_q * hdim_v : hdim_v);
         const ck_tile::index_t nhead_stride_lsed    = shape_seqlen_q;
         const ck_tile::index_t nhead_stride_dbias =
-            (i_perm ? shape_seqlen_q * max_seqlen_k : max_seqlen_k);
+            need_dbias ? (i_perm ? dbias_strides->head : max_seqlen_k) : 0;
         // setup batch_stride_* arguments
         const ck_tile::index_t batch_stride_q       = (nhead * shape_seqlen_q * hdim_q);
         const ck_tile::index_t batch_stride_k       = (nhead_k * shape_seqlen_k * hdim_q);
@@ -590,12 +644,12 @@ bwd_result fmha_bwd_run(mode_enum mode,
         const ck_tile::index_t batch_stride_bias =
             bias_batch == 1 ? 0 : bias_heads * shape_seqlen_q * max_seqlen_k;
         const ck_tile::index_t batch_stride_o       = (nhead * shape_seqlen_q * hdim_v);
-        const ck_tile::index_t batch_stride_randval = (nhead * shape_seqlen_q * max_seqlen_k);
+        const ck_tile::index_t batch_stride_randval = randval_strides->batch;
         const ck_tile::index_t batch_stride_do      = (nhead * shape_seqlen_q * hdim_v);
         const ck_tile::index_t batch_stride_lsed    = (nhead * shape_seqlen_q);
         const ck_tile::index_t batch_stride_dk      = (nhead * shape_seqlen_k * hdim_q);
         const ck_tile::index_t batch_stride_dv      = (nhead * shape_seqlen_k * hdim_v);
-        const ck_tile::index_t batch_stride_dbias   = (nhead * shape_seqlen_q * max_seqlen_k);
+        const ck_tile::index_t batch_stride_dbias   = dbias_strides->batch;
 
         void* ws_ptr = ws_size > 0 ? ws_buf.GetDeviceBuffer() : nullptr;
 
@@ -691,6 +745,15 @@ bwd_result fmha_bwd_run(mode_enum mode,
                              debug_dump_mode};
     }();
 
+    const bool half_group = hcu_half && mode == mode_enum::group;
+    // Keep P and dS in FP32 for the independent packed reference. The original
+    // batch reference and low-level debug dumps model the GEMM input rounding.
+    const auto reference_operand = [&](const ck_tile::HostTensor<AccDataType>& x) {
+        if constexpr(!is_fp32)
+            if(!half_group || debug_dump_mode != 0)
+                return x.template CopyAsType<GemmDataType>().template CopyAsType<AccDataType>();
+        return x;
+    };
     std::vector<ck_tile::HostTensor<QDataType>> q_host_refs;
     std::vector<ck_tile::HostTensor<KDataType>> k_host_refs;
     std::vector<ck_tile::HostTensor<VDataType>> v_host_refs;
@@ -698,14 +761,14 @@ bwd_result fmha_bwd_run(mode_enum mode,
     std::vector<ck_tile::HostTensor<RandValOutputDataType>> randval_host_refs;
     std::vector<ck_tile::HostTensor<AccDataType>> s_hp_host_refs;
     std::vector<ck_tile::HostTensor<AccDataType>> p_hp_host_refs;
-    std::vector<ck_tile::HostTensor<GemmDataType>> p_lp_host_refs;
+    std::vector<ck_tile::HostTensor<AccDataType>> p_kept_host_refs;
     std::vector<ck_tile::HostTensor<AccDataType>> p_sink_host_refs;
 
     // This standalone runner supplies CPU O/LSE to backward. Recomputing QK in TF32
     // with an FP32 QK normalizer would give inconsistent probabilities. Mirror the
     // gfx936/gfx938 MMAC input truncation for GEMMs only; in particular dO dot O
-    // is an FP32 reduction. benchmark_fp32.py checks the real device FWD+BWD pair
-    // against a separate, strict FP32 reference.
+    // is an FP32 reduction. benchmarks/benchmark_fp32.py checks the device FWD+BWD
+    // pair against a separate, strict FP32 reference.
     const auto gemm_input = [use_tf32](auto x) {
         if constexpr(std::is_same_v<decltype(x), float>)
         {
@@ -759,10 +822,9 @@ bwd_result fmha_bwd_run(mode_enum mode,
             ck_tile::HostTensor<AccDataType> p_hp_host_ref(
                 {nhead, real_seqlen_q, real_seqlen_k}); // p_hp_g_m_n high precision
 
-            // p_lp_g_m_n low precision used for fwd (with rp_undrop)
-            ck_tile::HostTensor<GemmDataType> p_fwd_host_ref({nhead, real_seqlen_q, real_seqlen_k});
-            // p_lp_g_m_n low precision used for bwd (no rp_undrop)
-            ck_tile::HostTensor<GemmDataType> p_lp_host_ref({nhead, real_seqlen_q, real_seqlen_k});
+            // O uses the inverted dropout factor. dV applies it after the GEMM.
+            ck_tile::HostTensor<AccDataType> p_fwd_host_ref({nhead, real_seqlen_q, real_seqlen_k});
+            ck_tile::HostTensor<AccDataType> p_kept_host_ref({nhead, real_seqlen_q, real_seqlen_k});
 
             ck_tile::index_t nr = nhead / nhead_k;
 
@@ -788,7 +850,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
                 s_host_ref,
                 gemm_input,
                 gemm_input,
-                ck_tile::scales(scale)); // s_g_m_n = scale * q_g_m_k@k_g_n_k
+                ck_tile::scales(scale));
 
             if(bias.type == bias_enum::elementwise_bias)
             {
@@ -936,23 +998,34 @@ bwd_result fmha_bwd_run(mode_enum mode,
             if(p_drop > 0)
             {
                 auto p_dropped_hp_host_ref = p_hp_host_ref;
-                ck_tile::reference_batched_dropout_randval<is_fp32>(
-                    randval_host_ref, wb, drop_seed, drop_offset);
+                if(hcu_half || is_fp32)
+                    ck_tile::reference_batched_dropout_randval<true>(
+                        randval_host_ref, wb, drop_seed, drop_offset,
+                        hcu_half && arch == ck_tile::hcu_target_enum::gfx938, threshold);
+                else
+                    ck_tile::reference_batched_dropout_randval<false>(
+                        randval_host_ref, wb, drop_seed, drop_offset);
+                // Load policies read random bytes from packed rows. Generate them
+                // with the logical batch and row, then store at the physical offset.
+                if(load_randval && mode == mode_enum::group)
+                    randval_host_ref.ForEach([&](auto& self, const auto& idx) {
+                        randval_host(b, idx[0], query_offset + idx[1], idx[2]) = self(idx);
+                    });
                 ck_tile::reference_batched_dropout(
                     p_dropped_hp_host_ref, randval_host_ref, p_undrop_in_uint8_t, 1.f);
-                p_lp_host_ref = p_dropped_hp_host_ref.template CopyAsType<GemmDataType>();
+                p_kept_host_ref = reference_operand(p_dropped_hp_host_ref);
                 p_dropped_hp_host_ref.ForEach(
                     [&](auto& self, const auto& idx) { self(idx) *= rp_undrop; });
-                p_fwd_host_ref = p_dropped_hp_host_ref.template CopyAsType<GemmDataType>();
+                p_fwd_host_ref = reference_operand(p_dropped_hp_host_ref);
             }
             else
             {
-                p_lp_host_ref  = p_hp_host_ref.template CopyAsType<GemmDataType>();
-                p_fwd_host_ref = p_lp_host_ref;
+                p_kept_host_ref = reference_operand(p_hp_host_ref);
+                p_fwd_host_ref  = p_kept_host_ref;
             }
 
             // O = P * V
-            ck_tile::reference_batched_gemm<GemmDataType, VDataType, AccDataType, ODataType>(
+            ck_tile::reference_batched_gemm<AccDataType, VDataType, AccDataType, ODataType>(
                 p_fwd_host_ref, v_host_ref, o_host_ref, gemm_input, gemm_input);
 
             // clang-format off
@@ -972,7 +1045,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
             o_host_refs.push_back(std::move(o_host_ref));
             s_hp_host_refs.push_back(std::move(s_host_ref));
             p_hp_host_refs.push_back(std::move(p_hp_host_ref));
-            p_lp_host_refs.push_back(std::move(p_lp_host_ref));
+            p_kept_host_refs.push_back(std::move(p_kept_host_ref));
             p_sink_host_refs.push_back(std::move(p_sink_host_ref));
             if(p_drop > 0)
             {
@@ -982,14 +1055,13 @@ bwd_result fmha_bwd_run(mode_enum mode,
 
         o_buf.ToDevice(o_host.data());
         lse_buf.ToDevice(lse_host.data());
+        if(load_randval && mode == mode_enum::group)
+            randval_buf.ToDevice(randval_host.data());
     };
 
-    // FP32 consumes O and LSE even when validation is disabled. Keep CPU forward and
-    // transfers outside the timed region and reuse the reference for gradient checks.
-    if constexpr(is_fp32)
-    {
-        prepare_forward();
-    }
+    // All backward kernels consume O and LSE even without validation. Keep CPU
+    // forward and transfers outside the timed region and reuse them for checks.
+    prepare_forward();
 
     const float ave_time = launcher(fmha_args, stream_config);
     if(ave_time < 0)
@@ -1018,11 +1090,6 @@ bwd_result fmha_bwd_run(mode_enum mode,
     }
     else
     {
-        if constexpr(!is_fp32)
-        {
-            prepare_forward();
-        }
-
         // set to bad values to check if the kernel writes to these buffers
         ck_tile::FillConstant<QGradDataType>{ck_tile::numeric<QGradDataType>::infinity()}(dq_host);
         ck_tile::FillConstant<KGradDataType>{ck_tile::numeric<KGradDataType>::infinity()}(dk_host);
@@ -1039,7 +1106,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
         }
         else
             dbias_buf.SetZero();
-        if(is_fp32 && s_randval)
+        if(s_randval && !load_randval)
             randval_buf.SetZero();
         if(sink_grad)
             d_sink_buf.SetZero();
@@ -1054,9 +1121,19 @@ bwd_result fmha_bwd_run(mode_enum mode,
                                        : nullptr,
             stream_config_v,
             pinned_host_alloc);
-        launcher(fmha_args, stream_config_v);
-
         const bool debug_d = std::getenv("CK_TILE_FMHA_BWD_DEBUG_D") != nullptr;
+        std::vector<uint8_t> recomputed(debug_d && half_group ? d_host.get_element_space_size() : 0);
+        if(!recomputed.empty())
+        {
+            ck_tile::DeviceMem recomputed_buf(recomputed.size());
+            recomputed_buf.SetZero();
+            auto* flags = static_cast<uint8_t*>(recomputed_buf.GetDeviceBuffer());
+            if(fmha_bwd_dispatch(traits, fmha_args, stream_config_v, flags) < 0)
+                return bwd_result::failure;
+            recomputed_buf.FromDevice(recomputed.data());
+        }
+        else if(launcher(fmha_args, stream_config_v) < 0)
+            return bwd_result::failure;
         if(debug_d)
             d_buf.FromDevice(d_host.data());
         dq_buf.FromDevice(dq_host.data());
@@ -1105,8 +1182,11 @@ bwd_result fmha_bwd_run(mode_enum mode,
 
         // Track the index into reference vectors (may differ from wb if batches were skipped)
         ck_tile::index_t ref_idx = 0;
-        const auto [rtol, atol]  = use_tf32 ? ck_tile::make_tuple(1e-3, 1e-3)
-                                           : get_elimit<DataTypeConfig>(hdim_q, hdim_v);
+        const auto [rtol, atol] = use_tf32 ? ck_tile::make_tuple(1e-3, 1e-3)
+                                          : get_elimit<DataTypeConfig>(hdim_q, hdim_v);
+        constexpr double half_tol = std::is_same_v<DataTypeConfig, FmhaBwdBf16> ? 3e-2 : 5e-3;
+        const double grad_rtol = half_group ? half_tol : rtol;
+        const double grad_atol = half_group ? half_tol : atol;
         std::array<double, 5> max_abs_error{};
 
         // validation sink accumulator: global over batch, shape [nhead]
@@ -1134,14 +1214,15 @@ bwd_result fmha_bwd_run(mode_enum mode,
 
             if(real_seqlen_q == 0 || real_seqlen_k == 0)
             {
-                if constexpr(is_fp32)
+                if(is_fp32 || mode == mode_enum::group)
                 {
                     // The nonempty side must be written even with no attention pairs.
                     auto zero = [&](const auto& tensor, int start, int rows, int dim) {
                         for(int h = 0; h < nhead; ++h)
                             for(int r = start; r < start + rows; ++r)
                                 for(int d = 0; d < dim; ++d)
-                                    if((i_perm ? tensor(b, h, r, d) : tensor(b, r, h, d)) != 0.f)
+                                    if(ck_tile::type_convert<float>(
+                                           i_perm ? tensor(b, h, r, d) : tensor(b, r, h, d)) != 0.f)
                                         return false;
                         return true;
                     };
@@ -1157,8 +1238,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
 
             if(s_randval)
             {
-                // Only the validation launch has written the replayed values. Masked tiles
-                // can be skipped entirely, so only compare bytes for valid attention pairs.
+                // Masked tiles can be skipped, so compare only valid attention pairs.
                 const auto& expected = randval_host_refs[ref_idx];
                 ck_tile::HostTensor<RandValOutputDataType> result(
                     {nhead, real_seqlen_q, real_seqlen_k});
@@ -1174,8 +1254,6 @@ bwd_result fmha_bwd_run(mode_enum mode,
                 {nhead, real_seqlen_q, hdim_v}); // do_g_m_o
             ck_tile::HostTensor<AccDataType> ds_hp_host_ref(
                 {nhead, real_seqlen_q, real_seqlen_k}); // ds_g_m_n high precision
-            ck_tile::HostTensor<GemmDataType> ds_lp_host_ref(
-                {nhead, real_seqlen_q, real_seqlen_k}); // ds_g_m_n low precision
             ck_tile::HostTensor<AccDataType> dp_hp_host_ref(
                 {nhead, real_seqlen_q, real_seqlen_k}); // dp_g_m_n high precision
             ck_tile::HostTensor<BiasGradDataType> dbias_host_ref(
@@ -1192,12 +1270,38 @@ bwd_result fmha_bwd_run(mode_enum mode,
             else       do_host_ref.ForEach([&](auto& self, auto i) { self(i) = do_host(b, i[1] + query_offset, i[0], i[2]); });
             // clang-format on
 
+            // dP = (dO @ V^T) * keep_mask. Apply the inverse keep probability later.
+            auto v_t_host_ref = v_host_refs[ref_idx].transpose({0, 2, 1}); // v_g_o_n -> v_g_n_o
+            ck_tile::reference_batched_gemm<OGradDataType, VDataType, AccDataType, AccDataType>(
+                do_host_ref, v_t_host_ref, dp_hp_host_ref, gemm_input, gemm_input);
+
+            if(p_drop > 0)
+            {
+                ck_tile::reference_batched_dropout(
+                    dp_hp_host_ref, randval_host_refs[ref_idx], p_undrop_in_uint8_t, 1.f);
+            }
+
+            const auto probability_dot = [&](auto h, auto q) {
+                AccDataType sum = 0;
+                for(int k = 0; k < real_seqlen_k; ++k)
+                    sum += p_hp_host_refs[ref_idx](h, q, k) * dp_hp_host_ref(h, q, k);
+                return sum;
+            };
+
             if(debug_d)
             {
                 ck_tile::HostTensor<DDataType> d_host_ref({nhead, real_seqlen_q});
                 ck_tile::HostTensor<DDataType> d_host_result({nhead, real_seqlen_q});
 
                 d_host_ref.ForEach([&](auto& self, auto idx) {
+                    // Recomputed rows bypass the rounded O. Their dP already
+                    // includes the dropout mask, so do not multiply by keep again.
+                    const size_t row = size_t(idx[0]) * shape_seqlen_q + query_offset + idx[1];
+                    if(!recomputed.empty() && recomputed[row])
+                    {
+                        self(idx) = ck_tile::type_convert<DDataType>(probability_dot(idx[0], idx[1]));
+                        return;
+                    }
                     AccDataType do_dot_o = 0;
                     for(int o = 0; o < hdim_v; o++)
                     {
@@ -1225,36 +1329,29 @@ bwd_result fmha_bwd_run(mode_enum mode,
                 }
             }
 
-            // dP = dO@V x Z w/  dropout
-            // dP = dO@V     w/o dropout
-            auto v_t_host_ref = v_host_refs[ref_idx].transpose({0, 2, 1}); // v_g_o_n -> v_g_n_o
-            ck_tile::reference_batched_gemm<OGradDataType, VDataType, AccDataType, AccDataType>(
-                do_host_ref, v_t_host_ref, dp_hp_host_ref, gemm_input, gemm_input);
-
-            if(p_drop > 0)
-            {
-                ck_tile::reference_batched_dropout(
-                    dp_hp_host_ref, randval_host_refs[ref_idx], p_undrop_in_uint8_t, 1.f);
-            }
-
-            // dS_i_j = P_i_j .* (dP_i_j - dO_i dot O_i)
+            // dP already includes the keep mask. The packed reference uses
+            // sum(P * dP) so rounding O cannot hide a gradient error. Debug
+            // dumps and the original Batch reference model the device inputs.
             ck_tile::make_ParallelTensorFunctor(
-                [&](auto i0, auto i1, auto i2) {
-                    AccDataType do_dot_o = 0;
-                    for(int o = 0; o < hdim_v; o++)
+                [&](auto i0, auto i1) {
+                    AccDataType center = 0;
+                    if(half_group && debug_dump_mode == 0)
                     {
-                        do_dot_o +=
-                            ck_tile::type_convert<AccDataType>(do_host_ref(i0, i1, o)) *
-                            ck_tile::type_convert<AccDataType>(o_host_refs[ref_idx](i0, i1, o)) *
-                            p_undrop;
+                        center = probability_dot(i0, i1);
                     }
-                    ds_hp_host_ref(i0, i1, i2) =
-                        ck_tile::type_convert<AccDataType>(p_hp_host_refs[ref_idx](i0, i1, i2) *
-                                                           (dp_hp_host_ref(i0, i1, i2) - do_dot_o));
+                    else
+                    {
+                        for(int o = 0; o < hdim_v; ++o)
+                            center += ck_tile::type_convert<AccDataType>(do_host_ref(i0, i1, o)) *
+                                      ck_tile::type_convert<AccDataType>(o_host_refs[ref_idx](i0, i1, o)) *
+                                      p_undrop;
+                    }
+                    for(int k = 0; k < real_seqlen_k; ++k)
+                        ds_hp_host_ref(i0, i1, k) = p_hp_host_refs[ref_idx](i0, i1, k) *
+                                                   (dp_hp_host_ref(i0, i1, k) - center);
                 },
                 ds_hp_host_ref.mDesc.get_lengths()[0],
-                ds_hp_host_ref.mDesc.get_lengths()[1],
-                ds_hp_host_ref.mDesc.get_lengths()[2])(std::thread::hardware_concurrency());
+                ds_hp_host_ref.mDesc.get_lengths()[1])(std::thread::hardware_concurrency());
 
             if(sink_grad)
             {
@@ -1287,42 +1384,41 @@ bwd_result fmha_bwd_run(mode_enum mode,
                 });
             }
 
-            ds_lp_host_ref = ds_hp_host_ref.template CopyAsType<GemmDataType>();
+            const auto ds_gemm_host_ref = reference_operand(ds_hp_host_ref);
 
-            // dV = P_drop^T@dO^T
-            // dV = P^T@dO^T w/o dropout
-            auto p_t_lp_host_ref =
-                p_lp_host_refs[ref_idx].transpose({0, 2, 1});      // p_lp_g_m_n -> p_lp_g_n_m
+            // dV = (P_kept^T @ dO) * rp_undrop. The reference GEMM takes B transposed.
+            auto p_t_kept_host_ref =
+                p_kept_host_refs[ref_idx].transpose({0, 2, 1}); // p_kept_g_m_n -> p_kept_g_n_m
             auto do_t_host_ref = do_host_ref.transpose({0, 2, 1}); // do_g_m_o -> do_g_o_m
             ck_tile::
-                reference_batched_gemm<GemmDataType, OGradDataType, AccDataType, VGradDataType>(
-                    p_t_lp_host_ref,
+                reference_batched_gemm<AccDataType, OGradDataType, AccDataType, VGradDataType>(
+                    p_t_kept_host_ref,
                     do_t_host_ref,
                     dv_host_ref,
                     gemm_input,
                     gemm_input,
-                    ck_tile::scales(rp_undrop)); // dv_g_n_o = p_lp_g_n_m@do_g_o_m
+                    ck_tile::scales(rp_undrop));
 
-            // dQ = scale * dS@K^T
+            // dQ = (dS @ K) * scale * rp_undrop
             auto k_t_host_ref = k_host_refs[ref_idx].transpose({0, 2, 1}); // k_g_n_k -> k_g_k_n
-            ck_tile::reference_batched_gemm<GemmDataType, KDataType, AccDataType, QGradDataType>(
-                ds_lp_host_ref,
+            ck_tile::reference_batched_gemm<AccDataType, KDataType, AccDataType, QGradDataType>(
+                ds_gemm_host_ref,
                 k_t_host_ref,
                 dq_host_ref,
                 gemm_input,
                 gemm_input,
-                ck_tile::scales(scale * rp_undrop)); // dq_g_m_k = ds_g_m_n@k_g_k_n
+                ck_tile::scales(scale * rp_undrop));
 
-            // dK = scale * dS^T@Q^T
-            auto ds_t_lp_host_ref = ds_lp_host_ref.transpose({0, 2, 1}); // ds_g_m_n -> ds_g_n_m
-            auto q_t_host_ref     = q_host_refs[ref_idx].transpose({0, 2, 1}); // q_g_m_k -> q_g_k_m
-            ck_tile::reference_batched_gemm<GemmDataType, QDataType, AccDataType, KGradDataType>(
-                ds_t_lp_host_ref,
+            // dK = (dS^T @ Q) * scale * rp_undrop
+            auto ds_t_gemm_host_ref = ds_gemm_host_ref.transpose({0, 2, 1}); // ds_g_m_n -> ds_g_n_m
+            auto q_t_host_ref       = q_host_refs[ref_idx].transpose({0, 2, 1}); // q_g_m_k -> q_g_k_m
+            ck_tile::reference_batched_gemm<AccDataType, QDataType, AccDataType, KGradDataType>(
+                ds_t_gemm_host_ref,
                 q_t_host_ref,
                 dk_host_ref,
                 gemm_input,
                 gemm_input,
-                ck_tile::scales(scale * rp_undrop)); // dk_g_n_k = ds_g_n_m@q_g_k_m
+                ck_tile::scales(scale * rp_undrop));
 
             ck_tile::HostTensor<QGradDataType> dq_host_result(
                 {nhead, real_seqlen_q, hdim_q}); // dq_g_m_k
@@ -1359,7 +1455,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
                     if(debug_dump_mode == 1 || debug_dump_mode == 8 || debug_dump_mode == 11)
                     {
                         self(idx) = ck_tile::type_convert<BiasGradDataType>(
-                            p_lp_host_refs[ref_idx](idx[0], idx[1], idx[2]));
+                            p_kept_host_refs[ref_idx](idx[0], idx[1], idx[2]));
                     }
                     else if(debug_dump_mode == 14)
                     {
@@ -1380,12 +1476,12 @@ bwd_result fmha_bwd_run(mode_enum mode,
                     else if(debug_dump_mode == 16)
                     {
                         self(idx) = ck_tile::type_convert<BiasGradDataType>(
-                            p_lp_host_refs[ref_idx](idx[0], idx[2], idx[1]));
+                            p_kept_host_refs[ref_idx](idx[0], idx[2], idx[1]));
                     }
                     else if(debug_dump_mode == 17)
                     {
                         self(idx) = ck_tile::type_convert<BiasGradDataType>(
-                            ds_lp_host_ref(idx[0], idx[2], idx[1]));
+                            ds_gemm_host_ref(idx[0], idx[2], idx[1]));
                     }
                     else if(debug_dump_mode == 18 || debug_dump_mode == 21)
                     {
@@ -1453,7 +1549,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
                     else
                     {
                         self(idx) = ck_tile::type_convert<BiasGradDataType>(
-                            ds_lp_host_ref(idx[0], idx[1], idx[2]));
+                            ds_gemm_host_ref(idx[0], idx[1], idx[2]));
                     }
                 });
                 auto debug_dump_error = [&]() {
@@ -1515,7 +1611,7 @@ bwd_result fmha_bwd_run(mode_enum mode,
                 continue;
             }
 
-            if constexpr(is_fp32)
+            if(is_fp32 || half_group)
             {
                 auto update_max_error = [](double& maximum, const auto& result, const auto& ref) {
                     if(result.size() != ref.size())
@@ -1525,8 +1621,8 @@ bwd_result fmha_bwd_run(mode_enum mode,
                     }
                     for(std::size_t i = 0; i < ref.size(); ++i)
                     {
-                        const double actual   = result.data()[i];
-                        const double expected = ref.data()[i];
+                        const double actual   = ck_tile::type_convert<float>(result.data()[i]);
+                        const double expected = ck_tile::type_convert<float>(ref.data()[i]);
                         if(!std::isfinite(actual) || !std::isfinite(expected))
                         {
                             maximum = std::numeric_limits<double>::infinity();
@@ -1545,18 +1641,18 @@ bwd_result fmha_bwd_run(mode_enum mode,
             bool dq_cur_pass  = ck_tile::check_err(dq_host_result,
                                                   dq_host_ref,
                                                   std::string("Error: QGrad Incorrect results!"),
-                                                  rtol,
-                                                  atol);
+                                                  grad_rtol,
+                                                  grad_atol);
             bool dk_cur_pass  = ck_tile::check_err(dk_host_result,
                                                   dk_host_ref,
                                                   std::string("Error: KGrad Incorrect results!"),
-                                                  rtol,
-                                                  atol);
+                                                  grad_rtol,
+                                                  grad_atol);
             bool dv_cur_pass  = ck_tile::check_err(dv_host_result,
                                                   dv_host_ref,
                                                   std::string("Error: VGrad Incorrect results!"),
-                                                  rtol,
-                                                  atol);
+                                                  grad_rtol,
+                                                  grad_atol);
 
             bool dbias_cur_pass = true;
             if(use_dbias)
@@ -1611,14 +1707,14 @@ bwd_result fmha_bwd_run(mode_enum mode,
             }
         }
 
-        if constexpr(is_fp32)
+        if(is_fp32 || half_group)
         {
             if(debug_dump_mode == 0 && ref_idx > 0)
             {
                 std::ostringstream stats;
                 if(use_tf32)
                     stats << ", reference=cpu_tf32_gemm";
-                stats << std::scientific << ", rtol=" << rtol << ", atol=" << atol
+                stats << std::scientific << ", rtol=" << grad_rtol << ", atol=" << grad_atol
                       << ", dq_max_abs_error=" << max_abs_error[0]
                       << ", dk_max_abs_error=" << max_abs_error[1]
                       << ", dv_max_abs_error=" << max_abs_error[2];

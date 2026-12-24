@@ -4,8 +4,10 @@
 """Check gfx936/gfx938 training kernels with CPU references.
 
 TF32 forward is compared to strict FP32. The standalone backward example
-uses CPU TF32 GEMM operands to reconstruct matching forward statistics;
-benchmark_fp32.py checks device forward + backward against strict FP32.
+uses CPU TF32 GEMM operands to reconstruct matching forward statistics.
+For the device pair, run example_hcu/ck_tile/01_fmha/benchmarks/benchmark_fp32.py
+from the repository root to compare against strict FP32.
+Build tile_fmha_fp32_benchmark to include the independent dropout sampling check.
 """
 
 import argparse
@@ -26,6 +28,12 @@ def forward_cases():
 
 
 def forward_edges(arch, prec='fp32'):
+    # Negative scaling must leave masked entries and the initial row maximum at -inf.
+    yield dict(d=64, mode=0, b=1, h=1, s=4, s_k=7, mask='t', lse=1, scale_s=-1)
+    # Include enough Philox tiles to exercise both sides of the fractional threshold.
+    for p_drop, device_seed in itertools.product((0.99, 0.99999), (0, 1)):
+        yield dict(d=64, mode=0, b=1, h=1, s=64, s_k=128, mask='0', lse=1,
+                   p_drop=p_drop, drop_seed=123456, drop_offset=0, drop_prefs=device_seed)
     for d in (64, 128):
         base = dict(d=d, mode=0, b=1, h=1, s=512, s_k=512, mask='0', lse=1, pack_gqa=0)
         for sq, sk, mask in [(128, 128, 't'), (512, 256, 'b'), (256, 512, 't'),
@@ -86,6 +94,9 @@ def backward_cases():
 
 
 def backward_edges():
+    for store in (0, 1):
+        yield dict(d=64, mode=0, b=1, h=1, s=64, s_k=128, mask='0', deterministic=0,
+                   p_drop=0.99, store_randval=store, drop_seed=123456, drop_offset=0)
     # Exercise both sides of the independent-output kernel's length limit. A
     # neutral sink leaves probabilities unchanged but requires regular BWD.
     for d in (64, 128):
@@ -161,6 +172,20 @@ def backward_long(arch, prec='fp32'):
             causal_heads = tf32 and arch == 'gfx938'
             yield dict(base, b=2, h=32, h_k=32, s=128, s_k=128, mask='t',
                        route='causal_head_b32x32_p1' if causal_heads else 'vector_b32x32')
+            if not tf32 and arch == 'gfx938':
+                # FP32 shares the triangular scratch at D128 only for S=2048.
+                for length, batch, count, mask, route in [
+                        (1024, 1, 8, 't', 'vector_b32x32'),
+                        (2048, 1, 8, 't', 'causal_head_b32x32_p1'),
+                        (2048, 2, 16, 'b', 'causal_head_b32x32_p2'),
+                        (2048, 1, 33, 'b', 'vector_b32x32')]:
+                    yield dict(base, b=batch, h=count, h_k=count, s=length, s_k=length, mask=mask,
+                               deterministic=int(mask == 'b'), route=route)
+                # At 32 contiguous heads the dense passes cover 9, 9, 14 heads.
+                # A ten-head scratch buffer keeps 20 heads in two even passes.
+                for batch, count, passes in [(1, 20, 2), (1, 32, 3), (2, 16, 3)]:
+                    yield dict(base, b=batch, h=count, h_k=count, s=2048, s_k=2048,
+                               route=f'head_b32x32_p{passes}')
             if causal_heads:
                 # At S=2048 the packed triangle fits 31 heads in 256 MiB.
                 # Check the diagonal, multiple passes and indivisible H.
@@ -176,7 +201,7 @@ def backward_long(arch, prec='fp32'):
             yield dict(base, h=8, h_k=8, s=256, s_k=256, mask='t:7,3',
                        route='long_b32x64')
         else:
-            if tf32 and arch == 'gfx938':
+            if arch == 'gfx938':
                 # D64 can share dS for long unmasked sequences. Check the
                 # 512-token threshold, an odd H, and two passes at 1024.
                 for length, batch, count, route in [
@@ -184,7 +209,13 @@ def backward_long(arch, prec='fp32'):
                         (1024, 1, 8, 'head_b32x32_p1'), (1024, 1, 65, 'vector_b32x16'),
                         (1024, 2, 34, 'head_b32x32_p2')]:
                     yield dict(base, b=batch, h=count, h_k=count, s=length, s_k=length,
-                               deterministic=1, route=route)
+                               deterministic=int(tf32), route=route)
+                if not tf32:
+                    # Each head uses 16 MiB at S=2048. Exercise the small
+                    # grid and the first split above the 256 MiB budget.
+                    for count, route in [(8, 'head_b32x32_p1'), (17, 'vector_b32x16'),
+                                         (18, 'head_b32x32_p2')]:
+                        yield dict(base, b=1, h=count, h_k=count, s=2048, s_k=2048, route=route)
             yield dict(base, h=8, h_k=8, s=256, s_k=256,
                        route='vector_b32x16' if tf32 or arch == 'gfx936' else 'long_b32x64')
             causal_heads = tf32 and arch == 'gfx938'
@@ -252,11 +283,17 @@ def main():
                         help='device GEMM precision; input and output tensors remain FP32')
     parser.add_argument('--arch', choices=('gfx936', 'gfx938'), default='gfx936',
                         help='target for checking architecture-specific kernel names')
-    parser.add_argument('--op', choices=('fwd', 'bwd', 'both', 'edges', 'long', 'fwd_edges'), default='both',
-                        help='bwd and both include the edge and long-sequence cases')
+    parser.add_argument('--op', choices=('fwd', 'bwd', 'both', 'edges', 'long', 'fwd_edges', 'dropout'),
+                        default='both', help='dropout runs only the independent sampling check')
     parser.add_argument('--jobs', type=int, default=1, help='concurrent checks; not for benchmarking')
     args = parser.parse_args()
     failed = 0
+    benchmark = args.bin / 'tile_fmha_fp32_benchmark'
+    if args.op == 'dropout' or (args.op in ('both', 'fwd', 'fwd_edges') and benchmark.is_file()):
+        result = subprocess.run([str(benchmark.resolve(strict=True)), '--check-dropout', args.prec],
+                                timeout=120, check=False)
+        failed += int(result.returncode != 0)
+        print('dropout sampling', 'PASS' if result.returncode == 0 else 'FAIL', flush=True)
     for name, op, cases in [('fwd', 'fwd', forward_cases),
                             ('fwd_edges', 'fwd', lambda: forward_edges(args.arch, args.prec)),
                             ('bwd', 'bwd', backward_cases), ('edges', 'bwd', backward_edges),

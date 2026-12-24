@@ -64,7 +64,13 @@ struct BlockFmhaPipelineQRKSVSAsync
     static constexpr bool kStoreLSE    = Problem::kStoreLSE;
     static constexpr bool kHasDropout  = Problem::kHasDropout;
     static constexpr bool kHasSink     = Problem::kHasSink;
-    static constexpr bool kScaleBeforeMax = BiasEnum != BlockAttentionBiasEnum::NO_BIAS || kHasSink;
+    // Scale before masking and reducing for either sign of the scale so
+    // masked logits and the initial running maximum stay at negative infinity.
+    static constexpr bool kHalf = std::is_same_v<PDataType, fp16_t> ||
+                                  std::is_same_v<PDataType, bf16_t>;
+    static constexpr bool kScaleBeforeMax =
+        kHalf || std::is_same_v<PDataType, float> || kIsGroupMode ||
+        BiasEnum != BlockAttentionBiasEnum::NO_BIAS || kHasSink;
 
     // last dimension vector length used to create tensor view(and decide buffer_load vector length)
     // ... together with tensor distribution. tensor dist should able to overwrite this
@@ -646,11 +652,21 @@ struct BlockFmhaPipelineQRKSVSAsync
                     randval_ptr,
                     k_dram_block_window.get_window_origin().at(number<0>{}),
                     p_compute,
-                    randval_dram_window);
+                    randval_dram_window,
+                    !kHalf);
             }
+            // Scale only the PV input after computing the softmax denominator.
+            if constexpr(std::is_same_v<PDataType, fp16_t>)
+                tile_elementwise_inout(
+                    [](auto& x) { x *= fmha_half::kDropoutWeightScale<PDataType>; }, p_compute);
 
             auto p = [&]() {
-                if constexpr(std::is_same_v<PDataType, fp16_t>)
+                // Packed backward uses O in dot(dO, O). Avoid biasing this
+                // reduction with a round-toward-zero conversion of P.
+                if constexpr(kIsGroupMode && std::is_same_v<PDataType, fp16_t>)
+                    return cast_tile<PDataType, false>(
+                        tile_elementwise_in(p_compute_element_func, p_compute));
+                else if constexpr(std::is_same_v<PDataType, fp16_t>)
                     return impl::cast_tile_pk_fp16_fp32<PDataType>(
                         tile_elementwise_in(p_compute_element_func, p_compute));
                 else
@@ -659,7 +675,7 @@ struct BlockFmhaPipelineQRKSVSAsync
             }();
 
             auto p_residual = p;
-            if constexpr(kHasDropout && std::is_same_v<PDataType, bf16_t>)
+            if constexpr(kHasDropout && kHalf)
             {
                 p_residual = tile_elementwise_in(
                     [&](const auto& full, const auto& rounded) {
@@ -711,7 +727,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                 }
             };
             bridge_p(p);
-            if constexpr(kHasDropout && std::is_same_v<PDataType, bf16_t>)
+            if constexpr(kHasDropout && kHalf)
             {
                 block_sync_lds();
                 bridge_p(p_residual);
@@ -734,7 +750,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                                v_lds_window,
                                sequence<(LdsSeq.at(number<k0_loops + i_k1>{})) * kN1, 0>{},
                                sequence<(LdsSeq.at(number<k0_loops + i_k1>{}) + 1) * kN1, kK1>{}));
-                if constexpr(kHasDropout && std::is_same_v<PDataType, bf16_t>)
+                if constexpr(kHasDropout && kHalf)
                 {
                     gemm_1(o_acc,
                            get_slice_tile(
@@ -813,7 +829,7 @@ struct BlockFmhaPipelineQRKSVSAsync
                         v_lds_window,
                         sequence<(LdsSeq.at(number<k0_loops + k1_loops - 1>{})) * kN1, 0>{},
                         sequence<(LdsSeq.at(number<k0_loops + k1_loops - 1>{}) + 1) * kN1, kK1>{}));
-                if constexpr(kHasDropout && std::is_same_v<PDataType, bf16_t>)
+                if constexpr(kHasDropout && kHalf)
                 {
                 gemm_1(
                     o_acc,
@@ -876,7 +892,14 @@ struct BlockFmhaPipelineQRKSVSAsync
             }();
             sweep_tile_span(o_spans[number<1>{}], [&](auto idx1) {
                 constexpr auto i_j_idx = make_tuple(idx0, idx1);
-                o_acc(i_j_idx) *= tmp;
+                // Inverted dropout can overflow the low-precision PV operand.
+                if constexpr(kHasDropout && kHalf)
+                    o_acc(i_j_idx) *=
+                        tmp * (dropout.rp_undrop / fmha_half::kDropoutWeightScale<PDataType>);
+                else if constexpr(std::is_same_v<PDataType, fp16_t>)
+                    o_acc(i_j_idx) *= tmp / fmha_half::kDropoutWeightScale<PDataType>;
+                else
+                    o_acc(i_j_idx) *= tmp;
             });
         });
 

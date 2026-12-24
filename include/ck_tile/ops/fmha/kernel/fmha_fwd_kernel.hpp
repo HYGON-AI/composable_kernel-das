@@ -8,6 +8,7 @@
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/common.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_bias_enum.hpp"
+#include "ck_tile/ops/fmha/block/block_dropout.hpp"
 
 #include <string>
 #include <type_traits>
@@ -54,7 +55,11 @@ struct FmhaFwdKernel
     static constexpr bool kStoreLSE         = FmhaPipeline::kStoreLSE;
     static constexpr bool kHasDropout       = FmhaPipeline::kHasDropout;
     static constexpr bool kHasSink          = FmhaPipeline::Problem::kHasSink;
-    static constexpr bool kUseLogicalLengths = std::is_same_v<QDataType, float>;
+    // Group offsets describe storage. Causal alignment must use the valid
+    // query and key lengths, even when each sample has trailing padding.
+    static constexpr bool kUseLogicalLengths =
+        std::is_same_v<QDataType, float> || std::is_same_v<QDataType, fp16_t> ||
+        std::is_same_v<QDataType, bf16_t>;
     static constexpr bool kDoFp8StaticQuant = FmhaPipeline::Problem::kDoFp8StaticQuant;
     using FmhaMask                 = ck_tile::remove_cvref_t<typename FmhaPipeline::FmhaMask>;
     static constexpr bool kHasMask = FmhaMask::IsMasking;
@@ -198,8 +203,7 @@ struct FmhaFwdKernel
         void init_dropout(float p_drop, uint64_t seed, uint64_t offset)
         {
             float p_undrop = 1.0 - p_drop;
-            p_undrop_in_uint8_t =
-                uint8_t(std::floor(p_undrop * std::numeric_limits<uint8_t>::max()));
+            threshold = DropoutThreshold::make(p_undrop);
             rp_undrop = 1.0 / p_undrop;
 
             this->drop_seed.val                 = seed;
@@ -210,8 +214,7 @@ struct FmhaFwdKernel
         void init_dropout(float p_drop, const uint64_t* seed_ptr, const uint64_t* offset_ptr)
         {
             float p_undrop = 1.0 - p_drop;
-            p_undrop_in_uint8_t =
-                uint8_t(std::floor(p_undrop * std::numeric_limits<uint8_t>::max()));
+            threshold = DropoutThreshold::make(p_undrop);
             rp_undrop = 1.0 / p_undrop;
 
             this->drop_seed.ptr                 = seed_ptr;
@@ -220,7 +223,7 @@ struct FmhaFwdKernel
         }
 
         float rp_undrop             = 1;
-        uint8_t p_undrop_in_uint8_t = std::numeric_limits<uint8_t>::max();
+        DropoutThreshold threshold{};
         bool is_store_randval       = false;
         void* rand_val_ptr          = nullptr;
 
@@ -996,7 +999,7 @@ struct FmhaFwdKernel
                                     kargs.is_drop_seed_offset_from_host ? kargs.drop_offset.val
                                                                         : *kargs.drop_offset.ptr,
                                     kargs.rp_undrop,
-                                    kargs.p_undrop_in_uint8_t,
+                                    kargs.threshold,
                                     kargs.is_store_randval};
             }
             else

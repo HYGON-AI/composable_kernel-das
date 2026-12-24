@@ -231,14 +231,12 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
         auto l     = MLBlockTileType{};
 
         clear_tile(o_acc);
-        if((__builtin_isinf_sign(sink_v) >= 0) && i_split == 0)
+        // Only split zero owns the virtual sink, even if it has no real keys.
+        const bool include_sink = i_split == 0 && sink_v > -numeric<float>::infinity();
+        if(include_sink)
         {
 #if CK_TILE_FMHA_FWD_FAST_EXP2
-            if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                         BiasEnum == BlockAttentionBiasEnum::ALIBI)
-                set_tile(m, sink_v * C_LOG2E * scale_s);
-            else
-                set_tile(m, sink_v * C_LOG2E);
+            set_tile(m, sink_v * C_LOG2E);
 #else
             set_tile(m, sink_v);
 #endif
@@ -280,14 +278,8 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
                     auto lse_acc =
                         make_static_distributed_tensor<LSEDataType>(m.get_tile_distribution());
 
-                    if(__builtin_isinf_sign(sink_v) >= 0 && i_split == 0)
-                    {
-                        set_tile(lse_acc, SMPLComputeDataType{sink_v * scale_s});
-                    }
-                    else
-                    {
-                        set_tile(lse_acc, -numeric<SMPLComputeDataType>::infinity());
-                    }
+                    set_tile(lse_acc,
+                             include_sink ? sink_v : -numeric<SMPLComputeDataType>::infinity());
 
                     store_tile(lse_acc_dram_window_tmp,
                                tile_elementwise_in(lse_acc_element_func, lse_acc));
@@ -299,29 +291,6 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
             }
         }
 
-        if(i_split > 0)
-        {
-            auto [start, end] = mask.GetTileRangeAlongX(
-                q_origin.at(number<0>{}), number<kM0>{}, number<kN0>{}, num_splits, i_split - 1);
-            if((__builtin_isinf_sign(sink_v) >= 0) && start >= end)
-            {
-#if CK_TILE_FMHA_FWD_FAST_EXP2
-                if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                             BiasEnum == BlockAttentionBiasEnum::ALIBI)
-                    set_tile(m, sink_v * C_LOG2E * scale_s);
-                else
-                    set_tile(m, sink_v * C_LOG2E);
-#else
-                set_tile(m, sink_v);
-#endif
-                set_tile(l, SMPLComputeDataType{1.0f});
-            }
-            else
-            {
-                set_tile(m, -numeric<SMPLComputeDataType>::infinity());
-                clear_tile(l);
-            }
-        }
         const index_t physical_seqlen_k_start = logical_seqlen_k_start + kv_l2p_offset;
         const index_t physical_seqlen_k_end   = logical_seqlen_k_end + kv_l2p_offset;
         // make sure the first tile is completely located in page-block (page-block size should be
@@ -396,11 +365,11 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
                 store_tile(k_lds_window, tile_elementwise_in(k_element_func, k_block_tile));
                 k_block_tile = load_tile(k_dram_window);
             }
-            const bool is_sink_tile = ((num_sink_loop - 1) == i_total_loops);
+            const bool is_last_sink_tile = ((num_sink_loop - 1) == i_total_loops);
 
             const auto k_move_offset = [&]() {
                 if constexpr(kHasSink)
-                    return is_sink_tile ? logical_seqlen_k_start - sink_seq_end + kN0 : kN0;
+                    return is_last_sink_tile ? logical_seqlen_k_start - sink_seq_end + kN0 : kN0;
                 else
                     return kN0;
             }();
@@ -475,9 +444,10 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
                                                     block_indices.kv_head_idx);
                     }, s_acc);
             }
-            else if constexpr(BiasEnum != BlockAttentionBiasEnum::NO_BIAS ||
-                              !CK_TILE_FMHA_FWD_FAST_EXP2)
+            else
             {
+                // A negative scale reverses score ordering and would turn a masked
+                // -inf into +inf. Scale before masking and taking the row maximum.
                 tile_elementwise_inout([&scale_s](auto& x) { x *= scale_s; }, s_acc);
             }
 
@@ -515,11 +485,15 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
             {
                 const auto k_origin = k_page_block_navigator.to_global_window_origin(
                     i_page_block_k, k_dram_block_window.get_window_origin());
+                // Every prefix tile belongs to this split, not just the tile
+                // immediately before the jump to the local attention window.
+                const auto start = i_total_loops < num_sink_loop ? kv_l2p_offset
+                                                                  : physical_seqlen_k_start;
                 set_tile_if(
                     s_acc,
                     -numeric<SMPLComputeDataType>::infinity(),
                     [&,
-                     physical_seqlen_k_start_ = is_sink_tile ? 0 : physical_seqlen_k_start,
+                     physical_seqlen_k_start_ = start,
                      physical_seqlen_k_end_   = physical_seqlen_k_end](auto tile_idx) {
                         (void)physical_seqlen_k_start_;
                         const auto col = k_origin.at(number<0>{}) + tile_idx.at(number<1>{});
@@ -602,30 +576,13 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
             constexpr auto p_spans = decltype(p_compute)::get_distributed_spans();
             sweep_tile_span(p_spans[number<0>{}], [&](auto idx0) {
                 constexpr auto i_idx = make_tuple(idx0);
-#if CK_TILE_FMHA_FWD_FAST_EXP2
-                auto row_max = scale_s * get_validated_m(m[i_idx]);
-#endif
+                const auto row_max = get_validated_m(m[i_idx]);
                 sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
                     constexpr auto i_j_idx = make_tuple(idx0, idx1);
 #if CK_TILE_FMHA_FWD_FAST_EXP2
-                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                                 BiasEnum == BlockAttentionBiasEnum::ALIBI)
-                    {
-                        p_compute(i_j_idx) = exp2(s[i_j_idx] - get_validated_m(m[i_idx]));
-                    }
-                    else
-                    {
-                        if constexpr(kHasLogitsSoftCap)
-                        {
-                            p_compute(i_j_idx) = exp2(s[i_j_idx] - get_validated_m(m[i_idx]));
-                        }
-                        else
-                        {
-                            p_compute(i_j_idx) = exp2(scale_s * s[i_j_idx] - row_max);
-                        }
-                    }
+                    p_compute(i_j_idx) = exp2(s[i_j_idx] - row_max);
 #else
-                    p_compute(i_j_idx)     = exp(s[i_j_idx] - get_validated_m(m[i_idx]));
+                    p_compute(i_j_idx) = exp(s[i_j_idx] - row_max);
 #endif
                 });
             });
@@ -639,28 +596,9 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
             sweep_tile_span(o_spans[number<0>{}], [&](auto idx0) {
                 constexpr auto i_idx = make_tuple(idx0);
 #if CK_TILE_FMHA_FWD_FAST_EXP2
-                const auto tmp = [&]() {
-                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                                 BiasEnum == BlockAttentionBiasEnum::ALIBI)
-                    {
-                        return exp2(m_old[i_idx] - get_validated_m(m[i_idx]));
-                    }
-                    else
-                    {
-                        if constexpr(kHasLogitsSoftCap)
-                        {
-
-                            return exp2(m_old[i_idx] - get_validated_m(m[i_idx]));
-                        }
-                        else
-                        {
-                            auto row_max = scale_s * get_validated_m(m[i_idx]);
-                            return exp2(scale_s * m_old[i_idx] - row_max);
-                        }
-                    }
-                }();
+                const auto tmp = exp2(m_old[i_idx] - get_validated_m(m[i_idx]));
 #else
-                const auto tmp       = exp(m_old[i_idx] - get_validated_m(m[i_idx]));
+                const auto tmp = exp(m_old[i_idx] - get_validated_m(m[i_idx]));
 #endif
                 l(i_idx) = tmp * l[i_idx] + rowsum_p[i_idx];
                 sweep_tile_span(o_spans[number<1>{}], [&](auto idx1) {
@@ -763,24 +701,9 @@ struct BlockFmhaFwdSplitKVPipelineQRKSVS
             sweep_tile_span(lse_acc_spans[number<0>{}], [&, m_ = m, l_ = l](auto idx0) {
                 constexpr auto i_idx = make_tuple(idx0);
 #if CK_TILE_FMHA_FWD_FAST_EXP2
-                if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                             BiasEnum == BlockAttentionBiasEnum::ALIBI)
-                {
-                    lse_acc(i_idx) = m_[i_idx] / C_LOG2E + log(l_[i_idx]);
-                }
-                else
-                {
-                    if constexpr(kHasLogitsSoftCap)
-                    {
-                        lse_acc(i_idx) = m_[i_idx] / C_LOG2E + log(l_[i_idx]);
-                    }
-                    else
-                    {
-                        lse_acc(i_idx) = m_[i_idx] * scale_s / C_LOG2E + log(l_[i_idx]);
-                    }
-                }
+                lse_acc(i_idx) = m_[i_idx] / C_LOG2E + log(l_[i_idx]);
 #else
-                    lse_acc(i_idx) = m_[i_idx] + log(l_[i_idx]);
+                lse_acc(i_idx) = m_[i_idx] + log(l_[i_idx]);
 #endif
             });
 

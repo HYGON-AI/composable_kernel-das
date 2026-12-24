@@ -55,6 +55,11 @@ list(JOIN INST_TARGETS , FMHA_TARGETS_ARG)
 
 set(FMHA_FWD_RECEIPT "3" CACHE STRING "FMHA forward codegen integration receipt")
 set(FMHA_BWD_RECEIPT "3" CACHE STRING "FMHA backward codegen integration receipt")
+set(FMHA_MASK_IMPL "simplified" CACHE STRING "FMHA mask implementation for both directions")
+set_property(CACHE FMHA_MASK_IMPL PROPERTY STRINGS simplified generic)
+if(NOT FMHA_MASK_IMPL MATCHES "^(simplified|generic)$")
+  message(FATAL_ERROR "FMHA_MASK_IMPL must be simplified or generic")
+endif()
 set(FMHA_FWD_OPT_DIM "64,128" CACHE STRING "Comma-separated FMHA forward head dimensions")
 set(FMHA_BWD_OPT_DIM "64,128" CACHE STRING "Comma-separated FMHA backward head dimensions")
 set(FMHA_FWD_KERNEL_FILTER "" CACHE STRING "Per-API FMHA forward codegen filters")
@@ -66,6 +71,7 @@ set(FMHA_FWD_CODE_GEN_COMMON_ARGS
   ${CMAKE_CURRENT_LIST_DIR}/generate.py
   --targets ${FMHA_TARGETS_ARG}
   --api ${FMHA_FWD_APIS}
+  --mask ${FMHA_MASK_IMPL}
   --receipt ${FMHA_FWD_RECEIPT}
   --optdim ${FMHA_FWD_OPT_DIM}
 )
@@ -73,6 +79,7 @@ set(FMHA_BWD_CODE_GEN_COMMON_ARGS
   ${CMAKE_CURRENT_LIST_DIR}/generate.py
   --targets ${FMHA_TARGETS_ARG}
   --api bwd
+  --mask ${FMHA_MASK_IMPL}
   --receipt ${FMHA_BWD_RECEIPT}
   --optdim ${FMHA_BWD_OPT_DIM}
 )
@@ -298,8 +305,20 @@ set_property(GLOBAL PROPERTY RULE_MESSAGES OFF)
 if(("gfx936" IN_LIST INST_TARGETS OR "gfx938" IN_LIST INST_TARGETS)
    AND FMHA_FWD_RECEIPT MATCHES "^(800|802|810|812)$"
    AND FMHA_BWD_RECEIPT MATCHES "^(800|802|810|812)$")
-  add_executable(tile_fmha_fp32_benchmark EXCLUDE_FROM_ALL benchmark_fp32.cpp)
+  add_executable(tile_fmha_fp32_benchmark EXCLUDE_FROM_ALL benchmarks/benchmark_fp32.cpp)
   target_link_libraries(tile_fmha_fp32_benchmark PRIVATE
     ${FMHA_FWD_INSTANCES} ${FMHA_BWD_INSTANCES})
   target_include_directories(tile_fmha_fp32_benchmark PRIVATE ${CMAKE_CURRENT_LIST_DIR})
+endif()
+
+# Packed FP16 / BF16 attention with the same inputs as the Torch harness.
+if(("gfx936" IN_LIST INST_TARGETS OR "gfx938" IN_LIST INST_TARGETS)
+   AND FMHA_FWD_RECEIPT MATCHES "^(3|4|802)$"
+   AND FMHA_BWD_RECEIPT MATCHES "^(3|4|802)$")
+  add_executable(tile_fmha_fp16_bf16_benchmark EXCLUDE_FROM_ALL benchmarks/benchmark_fp16_bf16.cpp)
+  target_compile_definitions(tile_fmha_fp16_bf16_benchmark PRIVATE
+    CK_TILE_FMHA_FWD_RECEIPT=${FMHA_FWD_RECEIPT} CK_TILE_FMHA_BWD_RECEIPT=${FMHA_BWD_RECEIPT})
+  target_link_libraries(tile_fmha_fp16_bf16_benchmark PRIVATE
+    ${FMHA_FWD_INSTANCES} ${FMHA_BWD_INSTANCES})
+  target_include_directories(tile_fmha_fp16_bf16_benchmark PRIVATE ${CMAKE_CURRENT_LIST_DIR})
 endif()

@@ -6,12 +6,77 @@
 #pragma once
 
 #include "ck_tile/core.hpp"
+#include "ck_tile/core/utility/philox_rand.hpp"
 // [HCU移植] 由上游 MFMA 头改为 HCU MMAC 头。dropout 随机数布局不再硬编码 MFMA SwizzleA 编码，
 // 改为从实际 warp gemm 的 WG::CWarpDstrEncoding 通用推导（见下方 RandValBlockInnerPartDstrEncoding），
 // 以保证 fwd/bwd 随机数布局与所用 MMAC warp gemm 一致。
 #include "ck_tile/ops/gemm/warp/warp_mmac_gemm.hpp"
 
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <variant>
+
 namespace ck_tile {
+
+// One byte per logical key. Group rows are indexed by physical query offset;
+// the key coordinate is local to each sequence, including padded batches.
+template <typename Args>
+bool validate_fmha_dropout_args(const Args& a,
+                                bool group,
+                                bool enabled,
+                                bool store,
+                                bool load = false)
+{
+    // All regular FWD/BWD paths use the head ratio and Group offsets,
+    // including launches without dropout or stored random bytes.
+    if(a.batch <= 0 || a.nhead_q <= 0 || a.nhead_k <= 0 || a.nhead_q % a.nhead_k != 0 ||
+       (group && (!a.seqstart_q_ptr || !a.seqstart_k_ptr)))
+        return false;
+    if(!(a.p_drop >= 0.f && a.p_drop < 1.f) || enabled != (a.p_drop > 0.f))
+        return false;
+    if(!enabled)
+        return !store && !load;
+    if(!load && a.drop_seed_offset.index() == 1)
+    {
+        const auto& [seed, offset] = std::get<1>(a.drop_seed_offset);
+        if(!seed || !offset)
+            return false;
+    }
+    if(!store && !load)
+        return true;
+
+    const auto columns = group && a.max_seqlen_k != -1 ? a.max_seqlen_k : a.seqlen_k;
+    if(!a.rand_val_ptr || a.seqlen_q <= 0 || columns <= 0 || a.stride_randval < columns)
+        return false;
+    if(group && !a.seqlen_k_ptr && !a.cu_seqlen_k_ptr &&
+       long_index_t(columns) * a.batch < a.seqlen_k)
+        return false;
+
+    // Tile views have 32-bit offsets within one sequence. Head and batch
+    // bases are computed separately in 64 bits. Check in stride order to
+    // allow both [B,H,Q,K] and interleaved [B,Q,H,K], including padding.
+    const auto rows = group ? a.max_seqlen_q : a.seqlen_q;
+    if(rows <= 0 || long_index_t(rows - 1) * a.stride_randval + columns >
+                        std::numeric_limits<index_t>::max())
+        return false;
+    using Axis = std::pair<index_t, index_t>; // stride, extent
+    std::array<Axis, 3> axes{{{a.stride_randval, a.seqlen_q},
+                              {a.nhead_q > 1 ? a.nhead_stride_randval : 0, a.nhead_q},
+                              {group || a.batch == 1 ? 0 : a.batch_stride_randval,
+                               group ? 1 : a.batch}}};
+    std::sort(axes.begin(), axes.end());
+    long_index_t span = columns;
+    for(const auto& [stride, extent] : axes)
+    {
+        if(extent == 1)
+            continue;
+        if(stride < span)
+            return false;
+        span += long_index_t(extent - 1) * stride;
+    }
+    return true;
+}
 
 struct NullBlockDropout
 {
@@ -45,6 +110,81 @@ struct LogicalDropoutRandomGenerator
     }
 };
 
+// Keep the byte comparison used by stored-mask consumers. The
+// byte straddling the requested keep probability also needs 16 fractional bits.
+struct DropoutThreshold
+{
+    uint8_t byte   = 255;
+    uint32_t count = 0;
+
+    static DropoutThreshold make(float keep)
+    {
+        return {static_cast<uint8_t>(keep * 255.f), static_cast<uint32_t>(keep * 0x1p24f)};
+    }
+
+    using Samples = ext_vector_t<uint8_t, 16>;
+    using Words   = ext_vector_t<uint32_t, 4>;
+
+    CK_TILE_HOST_DEVICE Samples sample(const philox& ph, uint64_t tile) const
+    {
+        const auto raw = ph.get_philox_4x32(tile);
+        const uint32_t fraction = count & 0xffff;
+        if(fraction == 0)
+            return bit_cast<Samples>(raw);
+
+        // One independent suffix per pair suffices unless both high bytes are
+        // on the boundary. Tile coordinates never use the two top bits.
+        const uint32_t boundary = count >> 16;
+        auto words = bit_cast<Words>(raw);
+        Words matches; // One low bit per boundary byte.
+        uint32_t collision = 0;
+#pragma unroll
+        for(int i = 0; i < 4; ++i)
+        {
+            const uint32_t x = words[i] ^ (boundary * 0x01010101u);
+            // Add 127 to each low seven bits; zero bytes alone leave bit 7 clear.
+            const uint32_t high = ((x & 0x7f7f7f7fu) + 0x7f7f7f7fu) | x;
+            matches[i] = (~high & 0x80808080u) >> 7;
+            collision |= matches[i] & (matches[i] >> 8);
+        }
+        const auto even = bit_cast<Words>(ph.get_philox_4x32(tile | (1ull << 63)));
+        Words replacements;
+#pragma unroll
+        for(int i = 0; i < 4; ++i)
+        {
+            replacements[i] = ((even[i] & 0xffffu) >= fraction ? 0x0101u : 0) |
+                              ((even[i] >> 16) >= fraction ? 0x01010000u : 0);
+        }
+        // If any pair hits twice, replace the odd suffixes for the entire tile.
+        if(collision & 0x00010001u)
+        {
+            const auto odd = bit_cast<Words>(ph.get_philox_4x32(tile | (1ull << 62)));
+#pragma unroll
+            for(int i = 0; i < 4; ++i)
+                replacements[i] = (replacements[i] & 0x00010001u) |
+                                  ((odd[i] & 0xffffu) >= fraction ? 0x0100u : 0) |
+                                  ((odd[i] >> 16) >= fraction ? 0x01000000u : 0);
+        }
+        // Each matching byte changes from boundary to byte or byte + 1.
+        // Both results fit in a byte, so neighboring bytes cannot change.
+#pragma unroll
+        for(int i = 0; i < 4; ++i)
+            words[i] += (replacements[i] & matches[i]) + (byte - boundary) * matches[i];
+        return bit_cast<Samples>(words);
+    }
+
+    template <typename T>
+    CK_TILE_HOST_DEVICE Samples generate(const philox& ph, uint64_t tile) const
+    {
+#if defined(__gfx936__) || defined(__gfx938__)
+        if constexpr(std::is_same_v<T, fp16_t> || std::is_same_v<T, bf16_t> ||
+                     std::is_same_v<T, float>)
+            return sample(ph, tile);
+#endif
+        return bit_cast<Samples>(ph.get_philox_4x32(tile));
+    }
+};
+
 struct BlockDropout
 {
     CK_TILE_HOST_DEVICE BlockDropout(index_t i_batch,
@@ -53,11 +193,11 @@ struct BlockDropout
                                      unsigned long long seed,
                                      unsigned long long offset,
                                      float rp_undrop_,
-                                     uint8_t p_undrop_in_uint8_t_,
+                                     DropoutThreshold threshold_,
                                      bool is_store_randval_)
-        : ph(seed, offset + (i_batch * nheads + i_head) * get_warp_size() + get_lane_id()),
+        : ph(seed, offset + (uint64_t(i_batch) * nheads + i_head) * get_warp_size() + get_lane_id()),
           rp_undrop(rp_undrop_),
-          p_undrop_in_uint8_t(p_undrop_in_uint8_t_),
+          threshold(threshold_),
           is_store_randval(is_store_randval_)
     {
     }
@@ -191,7 +331,8 @@ struct BlockDropout
     CK_TILE_HOST_DEVICE void Run(void* randval_ptr,
                                  const index_t start_n0_idx,
                                  PComputeWindow& p_compute,
-                                 RandValDramWindow& randval_dram_window) const
+                                 RandValDramWindow& randval_dram_window,
+                                 bool scale_weights = true) const
     {
         constexpr auto config =
             BlockGemm::Policy::template GetWarpGemmMWarpNWarp<typename BlockGemm::Problem>();
@@ -236,9 +377,8 @@ struct BlockDropout
                     uint2 rowcol        = make_uint2(block_row_start, block_col_start);
 
                     // generate random number
-                    uint8_t random_uint8_t[16];
-                    ph.get_random_16x8(random_uint8_t,
-                                       reinterpret_cast<unsigned long long&>(rowcol));
+                    const auto random_uint8_t = threshold.generate<typename BlockGemm::ADataType>(
+                        ph, bit_cast<uint64_t>(rowcol));
 
                     constexpr auto randval_dist_generated_spans =
                         decltype(randval_dist_generated)::get_distributed_spans();
@@ -271,8 +411,8 @@ struct BlockDropout
                 uint2 rowcol        = make_uint2(block_row_start, block_col_start);
 
                 // generate random number
-                uint8_t random_uint8_t[16];
-                ph.get_random_16x8(random_uint8_t, reinterpret_cast<unsigned long long&>(rowcol));
+                const auto random_uint8_t = threshold.generate<typename BlockGemm::ADataType>(
+                    ph, bit_cast<uint64_t>(rowcol));
 
                 constexpr auto randval_dist_generated_spans =
                     decltype(randval_dist_generated)::get_distributed_spans();
@@ -292,8 +432,8 @@ struct BlockDropout
                 sweep_tile_span(randval_spans[number<0>{}], [&](auto idx0) {
                     sweep_tile_span(randval_spans[number<1>{}], [&](auto idx1) {
                         constexpr auto p_idx = ck_tile::make_tuple(idx0, idx1);
-                        p_compute(p_idx)     = randval[p_idx] <= p_undrop_in_uint8_t
-                                                   ? p_compute[p_idx] * rp_undrop
+                        p_compute(p_idx)     = randval[p_idx] <= threshold.byte
+                                                   ? p_compute[p_idx] * (scale_weights ? rp_undrop : 1.f)
                                                    : PComputeDataType(0);
                     });
                 });
@@ -303,7 +443,7 @@ struct BlockDropout
 
     ck_tile::philox ph;
     const float rp_undrop;
-    const uint8_t p_undrop_in_uint8_t;
+    const DropoutThreshold threshold;
     const bool is_store_randval;
 };
 
@@ -348,7 +488,7 @@ struct BlockDropoutBwd<true, IsWG32_, IsStoreRandval_>
                                         float rp_undrop_,
                                         uint8_t p_undrop_in_uint8_t_)
         : ph(seed,
-             offset + (i_batch * nheads + i_head) * get_warp_size() +
+             offset + (uint64_t(i_batch) * nheads + i_head) * get_warp_size() +
                  (IsWG32 ? get_lane_id() : ((get_lane_id() & 47) + ((get_warp_id() & 1) << 4)))),
           rp_undrop(rp_undrop_),
           p_undrop_in_uint8_t(p_undrop_in_uint8_t_)
@@ -798,7 +938,7 @@ struct BlockDropoutBwdReplayHcu
                                                 unsigned long long seed,
                                                 unsigned long long offset,
                                                 float,
-                                                uint8_t threshold)
+                                                DropoutThreshold threshold)
         : seed_(seed),
           offset_(offset + (static_cast<unsigned long long>(i_batch) * nheads + i_head) * 64),
           threshold_(threshold)
@@ -841,11 +981,11 @@ struct BlockDropoutBwdReplayHcu
                 const unsigned long long subsequence =
                     static_cast<unsigned long long>(m / 16) |
                     (static_cast<unsigned long long>(n / 64) << 32);
-                uint8_t values[16];
                 philox generator(seed_, offset_ + lane);
-                generator.get_random_16x8(values, subsequence);
+                const auto values = threshold_.generate<typename BlockGemm::ADataType>(
+                    generator, subsequence);
                 random_tile(idx) = values[byte];
-                p(idx) = values[byte] <= threshold_ ? p[idx] : -p[idx];
+                p(idx) = values[byte] <= threshold_.byte ? p[idx] : -p[idx];
             });
         });
         if constexpr(IsStoreRandval)
@@ -859,7 +999,125 @@ struct BlockDropoutBwdReplayHcu
 
     const unsigned long long seed_;
     const unsigned long long offset_;
-    const uint8_t threshold_;
+    const DropoutThreshold threshold_;
 };
+
+// The packed FP16/BF16 kernels generate and replay the same mask without storing it.
+namespace fmha_half {
+
+// Both packed passes must round the scaled logit before subtracting a
+// maximum or LSE. An FMA would leave a residual even for identical logits.
+CK_TILE_DEVICE float scaled_logit(float x, float scale)
+{
+    float z = x * scale;
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(z));
+#endif
+    return z;
+}
+
+// Softmax weights are in [0, 1] before inverted dropout. Use the largest
+// power of two representable in FP16 to preserve small weights through MMAC.
+// Undo this factor in FP32 together with the reciprocal keep probability.
+template <typename T>
+inline constexpr float kDropoutWeightScale = std::is_same_v<T, fp16_t> ? 0x1p15f : 1.f;
+
+// Match the qr_async 16x64 Philox tile. For each lane gfx936 assigns one
+// query and 16 keys, while gfx938 assigns four queries and four keys.
+struct DropoutRng
+{
+    using Words = ck_tile::ext_vector_t<uint32_t, 4>;
+    using Bytes = ck_tile::ext_vector_t<uint8_t, 4>;
+    ck_tile::philox ph;
+    DropoutThreshold threshold;
+
+    CK_TILE_DEVICE Words tile(int m, int n) const
+    {
+        return bit_cast<Words>(threshold.sample(ph, uint64_t(m / 16) | (uint64_t(n / 64) << 32)));
+    }
+
+    // Forward lane (g, l) needs row l and keys g + 4*j in each 16-key step.
+    CK_TILE_DEVICE static Bytes forward(Words words, int step)
+    {
+#if defined(__gfx938__)
+        const int l = threadIdx.x % 16;
+        const int g = threadIdx.x / 16 % 4;
+        uint32_t pack = 0;
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            pack |= ((words[j] >> (8 * step)) & 255u) << (8 * j);
+        Bytes bytes{};
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            bytes[j] = __shfl(pack, 16 * (l / 4) + g + 4 * j, 64) >> (8 * (l % 4));
+        return bytes;
+#else
+        return ck_tile::bit_cast<Bytes>(words[step]);
+#endif
+    }
+
+    // Backward lane (g, l) owns rows 4*g + j and key 16*wave + l.
+    CK_TILE_DEVICE static Bytes backward(Words words, int wave)
+    {
+        Bytes bytes{};
+#if defined(__gfx938__)
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            bytes[j] = words[j] >> (8 * wave);
+#else
+        const int l = threadIdx.x % 16;
+        const int g = threadIdx.x / 16 % 4;
+#pragma unroll
+        for(int j = 0; j < 4; ++j)
+            bytes[j] = __shfl(words[wave], 16 * (l % 4) + 4 * g + j, 64) >> (8 * (l / 4));
+#endif
+        return bytes;
+    }
+};
+
+struct DropoutArgs
+{
+    uint64_t seed, offset;
+    const uint64_t *seed_ptr, *offset_ptr;
+    int nheads;
+    float inv_keep;
+    uint8_t threshold;
+    uint32_t keep_count;
+
+    template <typename A>
+    static DropoutArgs make(const A& a)
+    {
+        DropoutArgs d{};
+        const float keep = 1.f - a.p_drop;
+        d.inv_keep       = 1.f / keep;
+        const auto cut   = DropoutThreshold::make(keep);
+        d.threshold      = cut.byte;
+        d.keep_count     = cut.count;
+        d.nheads         = a.nhead_q;
+        if(a.drop_seed_offset.index() == 0)
+        {
+            const auto& pair = std::get<0>(a.drop_seed_offset);
+            d.seed           = pair.first;
+            d.offset         = pair.second;
+        }
+        else
+        {
+            const auto& pair = std::get<1>(a.drop_seed_offset);
+            d.seed_ptr       = static_cast<const uint64_t*>(pair.first);
+            d.offset_ptr     = static_cast<const uint64_t*>(pair.second);
+        }
+        return d;
+    }
+
+    CK_TILE_DEVICE DropoutRng rng(int batch, int head) const
+    {
+        const auto s = seed_ptr ? *seed_ptr : seed;
+        const auto o = offset_ptr ? *offset_ptr : offset;
+        const auto lane_offset = (uint64_t(batch) * nheads + head) * 64 + threadIdx.x % 64;
+        return {ck_tile::philox(s, o + lane_offset), {threshold, keep_count}};
+    }
+};
+
+} // namespace fmha_half
 
 } // namespace ck_tile

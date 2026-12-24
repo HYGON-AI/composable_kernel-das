@@ -13,8 +13,9 @@
 #include "ck_tile/ops/epilogue.hpp"
 #include "mask.hpp"
 #include "bias.hpp"
-#include "fmha_bwd_fp32_short.hpp"
-#include "fmha_bwd_fp32_long.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_bwd_fp32_short.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_bwd_fp32_long.hpp"
+#include "ck_tile/ops/fmha/kernel/fmha_bwd_half.hpp"
 
 #include <algorithm>
 #include <functional>
@@ -23,6 +24,9 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+
+namespace fmha_fp32 = ck_tile::fmha_fp32;
+namespace fmha_half = ck_tile::fmha_half;
 
 struct FmhaBwdFp32
 {
@@ -435,6 +439,10 @@ auto fmha_bwd_dq_dk_dv_create_kargs_and_grids(fmha_bwd_args args)
     }();
 
     kargs.lengths = fmha_bwd_lengths(args);
+    kargs.o_ptr = args.o_ptr;
+    kargs.stride_o = args.stride_o;
+    kargs.nhead_stride_o = args.nhead_stride_o;
+    kargs.batch_stride_o = args.batch_stride_o;
     dim3 grids = FmhaBwdDQDKDVKernel::GridSize(args.batch, args.nhead_q, args.max_seqlen_k);
     return ck_tile::make_tuple(kargs, grids);
 }
@@ -547,6 +555,8 @@ template <ck_tile::index_t HDim_,
 struct fmha_bwd_dq_dk_dv_traits_
 {
     using FmhaDropout = FmhaDropout_;
+    static constexpr bool kIsDeterministic = kIsDeterministic_;
+    static constexpr bool kHasBiasGrad = kHasBiasGrad_;
     static constexpr auto BiasEnum = BiasEnum_;
     static constexpr bool kIsGroupMode = kIsGroupMode_;
 };
@@ -651,52 +661,40 @@ template <typename T0 /*dot_do_o_trait*/,
           typename T1 /*dq_dk_dv_trait*/,
           typename T2 /*convert_dq_trait*/,
           typename Arch>
-float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budget = 0)
+float fmha_bwd_(const ck_tile::stream_config& s,
+                fmha_bwd_args a,
+                size_t ds_budget = 0,
+                uint8_t* debug_d_recomputed = nullptr)
 {
     using Dropout = typename T1::FmhaDropout;
     if constexpr(std::is_base_of_v<FmhaBwdFp32, typename T0::DataType>)
     {
         if(a.d_sink_ptr && !a.sink_ptr)
             return -1;
-#if !defined(CK_TILE_FMHA_BWD_FP32_DEBUG_DUMP)
-        if(a.debug_dump_mode != 0)
-        {
-            std::cerr << "Enable FMHA_BWD_FP32_DEBUG_DUMP to inspect intermediate FP32 tensors\n";
-            return -1;
-        }
-#endif
     }
-    if(!(a.p_drop >= 0 && a.p_drop < 1) || Dropout::IsDropout != (a.p_drop > 0))
+    else if(a.sink_ptr || a.d_sink_ptr)
     {
-        std::cerr << "fmha_bwd: dropout probability does not match the selected policy\n";
+        std::cerr << "Backward sink arguments are only supported for FP32/TF32.\n";
         return -1;
     }
-    if constexpr(Dropout::IsDropout)
+#if !defined(CK_TILE_FMHA_BWD_FP32_DEBUG_DUMP)
+    if constexpr(T1::kIsGroupMode || std::is_base_of_v<FmhaBwdFp32, typename T0::DataType>)
     {
-        if constexpr(Dropout::IsLoadRandval || Dropout::IsStoreRandval)
+        if(a.debug_dump_mode != 0)
         {
-            const auto columns = T1::kIsGroupMode ? a.max_seqlen_k : a.seqlen_k;
-            if(a.rand_val_ptr == nullptr || a.stride_randval < columns ||
-               (a.nhead_q > 1 && a.nhead_stride_randval <= 0) ||
-               (!T1::kIsGroupMode && a.batch > 1 && a.batch_stride_randval <= 0))
-            {
-                std::cerr << "fmha_bwd: randval storage and strides are required by the selected policy\n";
-                return -1;
-            }
-        }
-        if constexpr(!Dropout::IsLoadRandval)
-        {
-            if(a.drop_seed_offset.index() == 1)
-            {
-                const auto& [seed, offset] = std::get<1>(a.drop_seed_offset);
-                if(seed == nullptr || offset == nullptr)
-                {
-                    std::cerr << "fmha_bwd: device seed and offset must be non-null\n";
-                    return -1;
-                }
-            }
+            std::cerr << "Enable FMHA_BWD_FP32_DEBUG_DUMP to inspect FP32 or group tensors\n";
+            return -1;
         }
     }
+#endif
+    if(!ck_tile::validate_fmha_dropout_args(
+           a, T1::kIsGroupMode, Dropout::IsDropout, Dropout::IsStoreRandval, Dropout::IsLoadRandval))
+    {
+        std::cerr << "fmha_bwd: invalid dropout probability, seed/offset or randval layout\n";
+        return -1;
+    }
+    // The dot kernel and replay must use the same FP32 keep probability.
+    a.p_undrop = 1.f - a.p_drop;
     if constexpr(!std::is_same_v<T2, void>)
     {
         auto dot_do_o = [=](const ck_tile::stream_config& s_) {
@@ -705,6 +703,46 @@ float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budg
         };
         using Gfx936 = std::integral_constant<ck_tile::hcu_target_enum, ck_tile::hcu_target_enum::gfx936>;
         using Gfx938 = std::integral_constant<ck_tile::hcu_target_enum, ck_tile::hcu_target_enum::gfx938>;
+        if constexpr((std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>) &&
+                     (std::is_same_v<typename T0::DataType, FmhaBwdFp16> ||
+                      std::is_same_v<typename T0::DataType, FmhaBwdBf16>) &&
+                     (T0::HDim == 64 || T0::HDim == 128) && T1::kIsGroupMode &&
+                     T1::BiasEnum == ck_tile::BlockAttentionBiasEnum::NO_BIAS &&
+                     (!Dropout::IsDropout ||
+                      std::is_same_v<Dropout, ck_tile::BlockDropoutBwdReplayHcu<false>>) &&
+                     !T1::kHasBiasGrad && !T1::kIsDeterministic)
+        {
+            constexpr int D     = T0::HDim;
+            constexpr bool bf16 = std::is_same_v<typename T0::DataType, FmhaBwdBf16>;
+            const bool causal   = a.mask_type == static_cast<int>(mask_enum::mask_top_left) &&
+                                a.window_size_left < 0 && a.window_size_right == 0;
+            // Keep byte offsets within the signed 32-bit dQ atomic range.
+            const auto qh = int64_t(a.seqlen_q) * D;
+            const auto kh = int64_t(a.seqlen_k) * D;
+            if((causal || a.mask_type == static_cast<int>(mask_enum::no_mask)) &&
+               a.hdim_q == D && a.hdim_v == D && a.nhead_q == a.nhead_k &&
+               a.seqlen_q > 0 && a.seqlen_k > 0 && a.max_seqlen_k > 0 &&
+               qh <= INT32_MAX / static_cast<int>(sizeof(float)) &&
+               a.seqstart_q_ptr && a.seqstart_k_ptr && !a.cu_seqlen_q_ptr &&
+               !a.cu_seqlen_k_ptr && !a.seqlen_q_ptr && !a.seqlen_k_ptr &&
+               !a.sink_ptr && !a.d_sink_ptr && !a.debug_dump_mode && a.workspace_ptr &&
+               a.lse_ptr && a.d_ptr && a.stride_q == D && a.stride_k == D && a.stride_v == D &&
+               a.stride_do == D && a.stride_o == D && a.stride_dq == D && a.stride_dk == D &&
+               a.stride_dv == D && a.nhead_stride_lsed == a.seqlen_q &&
+               a.nhead_stride_q == qh && a.nhead_stride_do == qh && a.nhead_stride_o == qh &&
+               a.nhead_stride_dq == qh && a.nhead_stride_k == kh && a.nhead_stride_v == kh &&
+               a.nhead_stride_dk == kh && a.nhead_stride_dv == kh)
+            {
+                using Kernel = fmha_half::PackedBackward<D, bf16, Dropout::IsDropout>;
+                if(s.log_level_ > 0)
+                    std::cout << ", fmha_bwd_d" << D << (bf16 ? "_bf16" : "_fp16")
+                              << "_group_fused_b64x16" << (Dropout::IsDropout ? "_replay" : "")
+                              << std::flush;
+                if(causal)
+                    return Kernel::template launch<Arch, true>(s, a, debug_d_recomputed);
+                return Kernel::template launch<Arch, false>(s, a, debug_d_recomputed);
+            }
+        }
         if constexpr((std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>) &&
                      std::is_base_of_v<FmhaBwdFp32, typename T0::DataType> &&
                      (T0::HDim == 64 || T0::HDim == 128) && !T1::kIsGroupMode &&
@@ -730,7 +768,7 @@ float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budg
                     if(s.log_level_ > 0)
                         std::cout << ", fmha_bwd_dot_do_o_d" << D << suffix << "row"
                                   << "@fmha_bwd_d" << D << suffix << std::flush;
-                    if constexpr(D == 128 || (tf32 && !gfx936))
+                    if constexpr(D == 128 || !gfx936)
                     {
                         const int passes = a.workspace_ptr
                                                ? fmha_fp32::head_passes<gfx936, tf32, D>(
@@ -738,19 +776,26 @@ float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budg
                                                : 0;
                         if(passes > 0)
                         {
+                            const int heads = a.nhead_q / passes;
+                            fmha_fp32::HeadSchedule schedule{passes, heads, heads, a.batch};
+                            if constexpr(!gfx936 && !tf32 && D == 128)
+                            {
+                                if(!causal)
+                                    schedule = fmha_fp32::dense_head_schedule(a, schedule);
+                            }
                             if(s.log_level_ > 0)
                                 std::cout << (causal ? "causal_head_b32x32_p" : "head_b32x32_p")
-                                          << passes << std::flush;
-                            if constexpr(tf32 && !gfx936)
+                                          << schedule.passes << std::flush;
+                            if constexpr(!gfx936 && (tf32 || D == 128))
                             {
                                 if(causal)
                                     return ck_tile::launch_kernel(
                                         s, dot,
-                                        fmha_fp32::HeadBackward<true, true, D>::template make<Arch>(a, passes));
+                                        fmha_fp32::HeadBackward<tf32, true, D>::template make<Arch>(a, schedule));
                             }
                             return ck_tile::launch_kernel(
                                 s, dot,
-                                fmha_fp32::HeadBackward<tf32, false, D>::template make<Arch>(a, passes));
+                                fmha_fp32::HeadBackward<tf32, false, D>::template make<Arch>(a, schedule));
                         }
                     }
                     if(s.log_level_ > 0)
@@ -789,10 +834,11 @@ float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budg
             std::cout << ", " << fmha_bwd_dot_do_o_get_name_<T0, Arch>() << "@"
                       << fmha_bwd_convert_dq_get_name_<T2, Arch>() << "@"
                       << fmha_bwd_dq_dk_dv_get_name_<T1, Arch>() << std::flush;
-        // FP32 accumulates dQ atomically. Each warmup and timed iteration
-        // starts a new gradient, including when the caller reuses its workspace.
+        // Every timed iteration, including a warmup, starts a new accumulation.
+        // Both Batch and Group HCU kernels share the FP32 dQ workspace.
         auto zero_dq = [=](const ck_tile::stream_config& s_) {
-            if constexpr(std::is_base_of_v<FmhaBwdFp32, typename T0::DataType>)
+            if constexpr(std::is_base_of_v<FmhaBwdFp32, typename T0::DataType> ||
+                         std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>)
             {
                 const auto total_q = T1::kIsGroupMode ? a.seqlen_q : a.batch * a.seqlen_q;
                 const auto bytes = fmha_bwd_dq_dk_dv_dq_ws_device_upper_bound_<T1, Arch>(
@@ -839,6 +885,13 @@ float fmha_bwd_(const ck_tile::stream_config& s, fmha_bwd_args a, size_t ds_budg
 template <int Version = 2>
 float fmha_bwd(const fmha_bwd_traits&, fmha_bwd_args, const ck_tile::stream_config&);
 
+// The example's direct dispatch can record packed half D recomputations.
+// Zero-initialize one device byte per [head, packed query] for fallback rows.
+float fmha_bwd_dispatch(const fmha_bwd_traits&,
+                        fmha_bwd_args,
+                        const ck_tile::stream_config&,
+                        uint8_t* debug_d_recomputed);
+
 struct fmha_bwd_launcher
 {
     std::function<float(fmha_bwd_args, const ck_tile::stream_config&)> run{
@@ -848,6 +901,10 @@ struct fmha_bwd_launcher
         }};
     // Layout: [host-prepared metadata][device scratch for dq_acc or dS]
     size_t workspace_size = 0;
+
+    // The generated instance determines how backward obtains its random bytes.
+    enum class dropout_policy { none, load, replay };
+    dropout_policy dropout() const { return dropout_; }
 
     fmha_bwd_launcher(const fmha_bwd_traits&);
     // Optional FP32/TF32 dS budget in bytes (default 256 MiB). Zero keeps the
@@ -959,6 +1016,7 @@ struct fmha_bwd_launcher
 
     private:
     fmha_bwd_traits traits_{};
+    dropout_policy dropout_ = dropout_policy::none;
     size_t host_ws_size_    = 0;
     bool needs_zero_dq_acc_ = false;
     // Pure CPU; safe to invoke from a hipLaunchHostFunc callback.
@@ -999,6 +1057,9 @@ struct fmha_bwd_launcher
     void init(const fmha_bwd_traits& t, size_t fp32_ds_budget)
     {
         traits_ = t;
+        using Dropout = typename T1::FmhaDropout;
+        if constexpr(Dropout::IsDropout)
+            dropout_ = Dropout::IsLoadRandval ? dropout_policy::load : dropout_policy::replay;
         host_ws_size_         = fmha_bwd_dq_dk_dv_dq_ws_host_size_<T1, Arch>(t.batch);
         // [HCU移植] workspace 尺寸修复：上游代码仅在 host_ws_size_ > 0 时计算
         // device_ws_size，导致旧内核（host_ws_size_=0，仅需要 device dq_acc）的
@@ -1030,7 +1091,7 @@ struct fmha_bwd_launcher
         constexpr int D     = T0::HDim;
         constexpr bool tf32 = std::is_same_v<typename T0::DataType, FmhaBwdTf32>;
         if constexpr(std::is_base_of_v<FmhaBwdFp32, typename T0::DataType> &&
-                     (D == 128 || (D == 64 && tf32 && std::is_same_v<Arch, Gfx938>)) &&
+                     (D == 128 || (D == 64 && std::is_same_v<Arch, Gfx938>)) &&
                      !std::is_same_v<T2, void> && !T1::kIsGroupMode &&
                      (std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>))
         {
@@ -1056,7 +1117,9 @@ struct fmha_bwd_launcher
             return fmha_bwd_<T0, T1, T2, Arch>(s, a, ds_bytes);
         };
         workspace_size     = host_ws_size_ + device_ws_size;
-        needs_zero_dq_acc_ = fmha_bwd_dq_dk_dv_needs_zero_dq_acc_<T1, Arch>();
+        needs_zero_dq_acc_ = (std::is_same_v<T2, void> ||
+                              !(std::is_same_v<Arch, Gfx936> || std::is_same_v<Arch, Gfx938>)) &&
+                             fmha_bwd_dq_dk_dv_needs_zero_dq_acc_<T1, Arch>();
     }
 
     public:

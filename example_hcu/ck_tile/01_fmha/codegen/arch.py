@@ -50,6 +50,12 @@ class ArchTrait:
         if self.filename_suffix is None:
             object.__setattr__(self, "filename_suffix", f"_{self.name}")
 
+    def needs_window_mask(self, dtype: str, mask: str) -> bool:
+        # Both Batch and Group use the causal trait for t: and b: alignment.
+        # The run arguments can specify a finite left edge in either mode.
+        return (self.name in ("gfx936", "gfx938") and mask == "causal"
+                and dtype in ("fp16", "bf16", "bf16_fp32kv"))
+
     def guard_tf32_dispatch(self, dtype: str, body: str) -> str:
         # A runtime device-name check cannot prevent a different device pass
         # from instantiating inline TF32 kernels in a multi-target build.

@@ -187,7 +187,7 @@ int override_num_splits_if_necessary(
         return num_splits;
     }
 
-    // tile size should match the generate.py
+    // Match the query tile size in codegen/ops/fmha_fwd_splitkv.py.
     const int kM0 = 64;
 
     const int num_m_blocks = ck_tile::integer_divide_ceil(max_seqlen_q, kM0);
@@ -494,7 +494,6 @@ fwd_result fmha_fwd_run(mode_enum mode,
 #endif
     const bool use_kvcache = (need_append_kvcache || use_cache_batch_idx || 0 < page_block_size);
 
-    // Reject unsupported padding usage in special pipelines (appendkv / splitkv / pagedkv)
     const bool has_group_q_padding =
         mode == mode_enum::group && (!seqlen_qpads.empty() && seqlen_qpads[0] > 0);
     const bool has_group_k_padding =
@@ -503,17 +502,6 @@ fwd_result fmha_fwd_run(mode_enum mode,
     const bool has_batch_q_padding = mode == mode_enum::batch && !q_eff_lens_per_batch.empty();
     const bool has_batch_k_padding = mode == mode_enum::batch && !kv_eff_lens_per_batch.empty();
     const bool has_batch_padding   = has_batch_q_padding || has_batch_k_padding;
-    const bool using_appendkv      = (0 < seqlen_knew || 0 < rotary_dim);
-    const bool using_pagedkv       = (0 < page_block_size);
-    const bool using_splitkv       = (num_splits > 1) || use_cache_batch_idx;
-    if((using_appendkv || using_pagedkv || using_splitkv) &&
-       (has_group_padding || has_batch_padding))
-    {
-        std::cerr << "Padding (physical or effective lengths) is not supported with "
-                     "appendkv/splitkv/pagedkv pipelines"
-                  << std::endl;
-        return fwd_result::invalid_args;
-    }
 
     std::tie(seqlen_qs, seqlen_ks, seqlen_qpads, seqlen_kpads) =
         generate_missing_seqlens(mode,
@@ -598,12 +586,6 @@ fwd_result fmha_fwd_run(mode_enum mode,
     {
         std::cerr << "p_drop must be in [0, 1)" << std::endl;
         return fwd_result::invalid_args;
-    }
-
-    bool s_randval = false;
-    if(p_drop > 0.0f && do_validation)
-    {
-        s_randval = true;
     }
 
 #if !CK_TILE_FMHA_FWD_SPLITKV_API
@@ -720,13 +702,22 @@ fwd_result fmha_fwd_run(mode_enum mode,
         // When max_seqlen_q == 1 and multiple head groups are merged (kMergeNumHeadGroupsSeqLenQ)
         // then more splits are required
         if(bias.type == bias_enum::no_bias && mask.type == mask_enum::no_mask &&
-           max_seqlen_q == 1 && nhead_k < nhead)
+           mask.sink == 0 && init_sink_value == 0 && max_seqlen_q == 1 && nhead_k < nhead)
         {
             nhead_merged        = nhead_k;
             max_seqlen_q_merged = max_seqlen_q * (nhead / nhead_k);
         }
         num_splits = override_num_splits_if_necessary(
             batch, nhead_merged, max_seqlen_q_merged, hdim_v, p_drop, num_splits);
+    }
+    // The heuristic can turn num_splits=0 into an actual split-KV launch.
+    // Check the resolved route before allocating workspace or ignoring effective lengths.
+    if((use_kvcache || num_splits > 1) && (has_group_padding || has_batch_padding))
+    {
+        std::cerr << "Padding (physical or effective lengths) is not supported with "
+                     "appendkv/splitkv/pagedkv pipelines"
+                  << std::endl;
+        return fwd_result::invalid_args;
     }
     if(128 < num_splits)
     {
@@ -766,6 +757,23 @@ fwd_result fmha_fwd_run(mode_enum mode,
                                   : (has_group_k_padding && !seqstart_k_with_padding_host.empty()
                                          ? seqstart_k_with_padding_host.back()
                                          : seqstart_k_host.back()));
+
+    // Contiguous BHSD: [Hkv, Hq/Hkv, Sq] and [Hkv, (Hq/Hkv)*Sq] share storage.
+    // Masked, biased and sink rows depend on the original head or sequence index.
+    const bool pack_queries = is_fp32 && pack_gqa &&
+                              nhead > nhead_k && i_perm && o_perm && mode == mode_enum::batch &&
+                              !has_batch_padding && !use_kvcache && num_splits <= 1 &&
+                              mask.type == mask_enum::no_mask && bias.type == bias_enum::no_bias &&
+                              init_sink_value == 0 && qscale.type == quant_scale_enum::no_scale;
+    const int query_group_size = pack_queries ? nhead / nhead_k : 1;
+    const bool s_randval       = p_drop > 0.f && do_validation;
+    const auto randval_strides = get_randval_strides(
+        s_randval, shape_batch, nhead, shape_seqlen_q, max_seqlen_k, query_group_size);
+    if(!randval_strides)
+    {
+        std::cerr << "Randval strides exceed the 32-bit index range\n";
+        return fwd_result::invalid_args;
+    }
 
     const ck_tile::index_t num_block_scale_q =
         (mode == mode_enum::batch)
@@ -864,8 +872,8 @@ fwd_result fmha_fwd_run(mode_enum mode,
         get_lengths(o_perm, shape_batch, nhead, shape_seqlen_q, hdim_v));
 
     ck_tile::HostTensor<RandValOutputDataType> randval_host(
-        p_drop > 0 ? get_lengths(true, shape_batch, nhead, shape_seqlen_q, max_seqlen_k)
-                   : std::array<ck_tile::index_t, 4>{1, 1, 1, 1});
+        s_randval ? get_lengths(true, shape_batch, nhead, shape_seqlen_q, max_seqlen_k)
+                  : std::array<ck_tile::index_t, 4>{1, 1, 1, 1});
 
     ck_tile::HostTensor<int32_t> block_table_host(
         0 < page_block_size ? std::array<ck_tile::index_t, 2>{batch, max_num_page_blocks / batch}
@@ -1081,7 +1089,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
     ck_tile::DeviceMem rotary_sin_buf(rotary_sin_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem drop_seed_buf(drop_prefs ? sizeof(uint64_t) : 0);
     ck_tile::DeviceMem drop_offset_buf(drop_prefs ? sizeof(uint64_t) : 0);
-    ck_tile::DeviceMem randval_buf(randval_host.get_element_space_size_in_bytes());
+    ck_tile::DeviceMem randval_buf(s_randval ? randval_host.get_element_space_size_in_bytes() : 0);
     ck_tile::DeviceMem alibi_slope_buf(alibi_slope_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem block_table_buf(block_table_host.get_element_space_size_in_bytes());
     ck_tile::DeviceMem cache_batch_idx_buf(cache_batch_idx_host.get_element_space_size_in_bytes());
@@ -1254,14 +1262,6 @@ fwd_result fmha_fwd_run(mode_enum mode,
         }
     };
 
-    // Contiguous BHSD: [Hkv, Hq/Hkv, Sq] and [Hkv, (Hq/Hkv)*Sq] share storage.
-    // Masked, biased and sink rows depend on the original head or sequence index.
-    const bool pack_queries = is_fp32 && pack_gqa &&
-                              nhead > nhead_k && i_perm && o_perm && mode == mode_enum::batch &&
-                              !has_batch_padding && !use_kvcache && num_splits <= 1 &&
-                              mask.type == mask_enum::no_mask && bias.type == bias_enum::no_bias &&
-                              init_sink_value == 0 && qscale.type == quant_scale_enum::no_scale;
-    const int query_group_size = pack_queries ? nhead / nhead_k : 1;
     if(pack_queries)
         std::cout << ", pack_gqa:" << nhead_k << "x" << shape_seqlen_q * query_group_size;
 
@@ -1284,7 +1284,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 return i_perm ? seqlen_knew : nhead_k * seqlen_knew;
         }();
         const ck_tile::index_t stride_bias    = (i_perm ? max_seqlen_k : bias_heads * max_seqlen_k);
-        const ck_tile::index_t stride_randval = (max_seqlen_k);
+        const ck_tile::index_t stride_randval = s_randval ? max_seqlen_k : 0;
         const ck_tile::index_t stride_o_acc   = (hdim_v);
         const ck_tile::index_t stride_o       = (o_perm ? hdim_v : nhead * hdim_v);
         // setup nhead_stride_* arguments
@@ -1309,7 +1309,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
         }();
         const ck_tile::index_t nhead_stride_bias =
             bias_heads == 1 ? 0 : (i_perm ? shape_seqlen_q * max_seqlen_k : max_seqlen_k);
-        const ck_tile::index_t nhead_stride_randval   = (shape_seqlen_q * max_seqlen_k);
+        const ck_tile::index_t nhead_stride_randval   = randval_strides->head;
         const ck_tile::index_t nhead_stride_lse       = shape_seqlen_q;
         const ck_tile::index_t nhead_stride_lse_acc   = (num_splits * shape_seqlen_q);
         const ck_tile::index_t nhead_stride_o_acc     = (num_splits * shape_seqlen_q * hdim_v);
@@ -1329,7 +1329,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
         const ck_tile::index_t batch_stride_vnew    = (nhead_k * hdim_v * seqlen_knew);
         const ck_tile::index_t batch_stride_bias =
             bias_batch == 1 ? 0 : bias_heads * shape_seqlen_q * max_seqlen_k;
-        const ck_tile::index_t batch_stride_randval = (nhead * shape_seqlen_q * max_seqlen_k);
+        const ck_tile::index_t batch_stride_randval = randval_strides->batch;
         const ck_tile::index_t batch_stride_lse     = (nhead * shape_seqlen_q);
         const ck_tile::index_t batch_stride_lse_acc = (nhead * num_splits * shape_seqlen_q);
         const ck_tile::index_t batch_stride_o_acc = (nhead * num_splits * shape_seqlen_q * hdim_v);
@@ -1359,6 +1359,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
         {
             args.num_head_q_total = nhead;
             args.head_start       = 0;
+            args.max_seqlen_k     = max_seqlen_k;
         }
 
         args.stride_q       = stride_q;
@@ -1506,7 +1507,6 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     args.nhead_stride_q *= query_group_size;
                     args.nhead_stride_o *= query_group_size;
                     args.nhead_stride_lse *= query_group_size;
-                    args.nhead_stride_randval *= query_group_size;
                 }
 
                 args.p_drop    = p_drop;
@@ -1963,6 +1963,24 @@ fwd_result fmha_fwd_run(mode_enum mode,
             }
         }
 
+        // Both HCU layouts use the same 16x64 Philox tiles. Keep the reference
+        // probabilities in FP32 for compensated dropout and packed attention.
+        constexpr bool half_input = std::is_same_v<DataTypeConfig, FmhaFwdFp16> ||
+                                    std::is_same_v<DataTypeConfig, FmhaFwdBf16>;
+        using RefPDataType = std::conditional_t<half_input, float, PDataType>;
+        const auto arch = ck_tile::get_hcu_target_enum();
+        const bool replay_hcu = (half_input || is_fp32) && p_drop > 0 &&
+                                (arch == ck_tile::hcu_target_enum::gfx936 ||
+                                 arch == ck_tile::hcu_target_enum::gfx938);
+        const auto round_batch_p = [&](auto& p) {
+            if constexpr(half_input)
+                if(mode == mode_enum::batch && !replay_hcu)
+                    p.ForEach([](auto& self, auto idx) {
+                        self(idx) = ck_tile::type_convert<float>(
+                            ck_tile::type_convert<PDataType>(self(idx)));
+                    });
+        };
+
         auto p_compute_element_func = [&]() {
             if constexpr(supports_qscale)
                 return ck_tile::scales{scale_p_host};
@@ -2033,7 +2051,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
 
             ck_tile::HostTensor<SMPLComputeDataType> s_host_ref(
                 {nhead, real_seqlen_q, real_seqlen_k});
-            ck_tile::HostTensor<PDataType> p_host_ref({nhead, real_seqlen_q, real_seqlen_k});
+            ck_tile::HostTensor<RefPDataType> p_host_ref({nhead, real_seqlen_q, real_seqlen_k});
             ck_tile::HostTensor<SMPLComputeDataType> lse_host_ref({nhead, real_seqlen_q});
 
             ck_tile::index_t nr = nhead / nhead_k;
@@ -2399,21 +2417,21 @@ fwd_result fmha_fwd_run(mode_enum mode,
                     s_host_ref, sink_host, s_with_sinks_ref, nhead, real_seqlen_q, real_seqlen_k);
 
                 // Compute softmax on extended tensor
-                ck_tile::HostTensor<PDataType> p_extended(
+                ck_tile::HostTensor<RefPDataType> p_extended(
                     {nhead, real_seqlen_q, real_seqlen_k + 1});
 
                 if(lse)
                 {
                     ck_tile::reference_batched_softmax<SMPLComputeDataType,
                                                        SMPLComputeDataType,
-                                                       PDataType>(
+                                                       RefPDataType>(
                         s_with_sinks_ref, p_extended, p_compute_element_func, lse_host_ref);
                 }
                 else
                 {
                     ck_tile::reference_batched_softmax<SMPLComputeDataType,
                                                        SMPLComputeDataType,
-                                                       PDataType>(
+                                                       RefPDataType>(
                         s_with_sinks_ref, p_extended, p_compute_element_func);
                 }
 
@@ -2428,14 +2446,14 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 {
                     ck_tile::reference_batched_softmax<SMPLComputeDataType,
                                                        SMPLComputeDataType,
-                                                       PDataType>(
+                                                       RefPDataType>(
                         s_host_ref, p_host_ref, p_compute_element_func, lse_host_ref);
                 }
                 else
                 {
                     ck_tile::reference_batched_softmax<SMPLComputeDataType,
                                                        SMPLComputeDataType,
-                                                       PDataType>(
+                                                       RefPDataType>(
                         s_host_ref, p_host_ref, p_compute_element_func);
                 }
             }
@@ -2470,25 +2488,34 @@ fwd_result fmha_fwd_run(mode_enum mode,
                               << "\tseqstart_k: " << seqstart_k_host << std::endl;
                 }
             }
+            round_batch_p(p_host_ref);
             if(p_drop > 0)
             {
 #if defined(CK_TILE_FMHA_ENABLE_DROPOUT_REF)
                 ck_tile::HostTensor<RandValOutputDataType> randval_host_ref(
                     {nhead, real_seqlen_q, real_seqlen_k});
+                const auto threshold = replay_hcu ? ck_tile::DropoutThreshold::make(p_undrop)
+                                                  : ck_tile::DropoutThreshold{};
                 if(pack_queries)
                 {
                     // Philox uses the head and row of the packed launch. The resulting
                     // contiguous bytes still have the original BHQK order.
                     ck_tile::HostTensor<RandValOutputDataType> packed(
                         {nhead_k, query_group_size * real_seqlen_q, real_seqlen_k});
-                    ck_tile::reference_batched_dropout_randval<true>(packed, wb, drop_seed, drop_offset);
+                    ck_tile::reference_batched_dropout_randval<true>(
+                        packed, wb, drop_seed, drop_offset, false, threshold);
                     std::copy_n(packed.data(), packed.size(), randval_host_ref.data());
                 }
+                else if(replay_hcu)
+                    ck_tile::reference_batched_dropout_randval<true>(
+                        randval_host_ref, wb, drop_seed, drop_offset,
+                        half_input && arch == ck_tile::hcu_target_enum::gfx938, threshold);
                 else
                     ck_tile::reference_batched_dropout_randval<is_fp32>(
                         randval_host_ref, wb, drop_seed, drop_offset);
                 ck_tile::reference_batched_dropout(
                     p_host_ref, randval_host_ref, p_undrop_in_uint8_t, rp_undrop);
+                round_batch_p(p_host_ref);
 
                 ck_tile::HostTensor<RandValOutputDataType> randval_host_result(
                     {nhead, real_seqlen_q, real_seqlen_k});
@@ -2534,12 +2561,12 @@ fwd_result fmha_fwd_run(mode_enum mode,
                                                                          OaccDataType>(
                     v_host_ref, v_descale_host_ref, kVScaleGranularity);
 
-                // P is not quantized and then dequantized here (PDataType = float).
+                // P is not quantized and then dequantized here (RefPDataType = float).
                 // On host softmax is computed for the whole row of S, while on device FA computes
                 // softmax and quantizes it in blocks of N0 values. Quantization on host would make
                 // reference results **less** precise than the device results for large seqlen_k!
 
-                ck_tile::reference_batched_gemm<PDataType, OaccDataType, OaccDataType, ODataType>(
+                ck_tile::reference_batched_gemm<RefPDataType, OaccDataType, OaccDataType, ODataType>(
                     p_host_ref,
                     v_host_ref2,
                     o_host_ref,
@@ -2556,7 +2583,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
                 const ck_tile::index_t v_offset =
                     (mode == mode_enum::batch) ? 0 : block_scale_seqstart_k_host[wb];
                 ck_tile::
-                    reference_batched_quant_gemm<PDataType, VDataType, OaccDataType, ODataType>(
+                    reference_batched_quant_gemm<RefPDataType, VDataType, OaccDataType, ODataType>(
                         p_host_ref,
                         v_host_ref,
                         o_host_ref,
@@ -2573,7 +2600,7 @@ fwd_result fmha_fwd_run(mode_enum mode,
 #endif
             else
             {
-                ck_tile::reference_batched_gemm<PDataType, VDataType, OaccDataType, ODataType>(
+                ck_tile::reference_batched_gemm<RefPDataType, VDataType, OaccDataType, ODataType>(
                     p_host_ref,
                     v_host_ref,
                     o_host_ref,

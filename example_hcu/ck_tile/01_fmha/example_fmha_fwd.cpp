@@ -89,12 +89,12 @@ auto create_args(int argc, char* argv[])
                 "init method:\n  ui or 0 - uniform random int\n  ni - normalized random int"
                 "\n  uf or 1 - uniform random float\n  nf - normalized random float"
                 "\n  tf or 2 - trig float"
-                "\n  tf or 3 - uniform random float, min max is the max of the type\n")
+                "\n  3 - uniform random Q/K/V over the range of each data type\n")
         .insert("seed",
                 "11939",
                 "random seed used for initializing input tensors. 0 for "
                 "non-deterministic seed")
-        .insert("p_drop", "0", "0~1 probability of dropout")
+        .insert("p_drop", "0", "probability of dropout in [0, 1)")
         .insert("drop_seed", "1", "seed for dropout random number generator")
         .insert("drop_offset", "0", "offset for dropout random number generator")
         .insert(

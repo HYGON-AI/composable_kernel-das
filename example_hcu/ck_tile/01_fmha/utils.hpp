@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <ostream>
 #include <sstream>
@@ -26,6 +27,32 @@ enum class mode_enum
     batch = 0,
     group
 };
+
+// The runners store random bytes in contiguous [B,H,Q,K] order. Only batch
+// mode with multiple physical batches needs a representable batch stride.
+struct RandvalStrides
+{
+    int32_t head  = 0;
+    int32_t batch = 0;
+};
+
+inline std::optional<RandvalStrides> get_randval_strides(bool required,
+                                                         int32_t batches,
+                                                         int32_t heads,
+                                                         int32_t rows,
+                                                         int32_t columns,
+                                                         int32_t packed_heads = 1)
+{
+    if(!required)
+        return RandvalStrides{};
+    const int64_t plane = int64_t(rows) * columns;
+    const auto limit    = std::numeric_limits<int32_t>::max();
+    if(batches <= 0 || heads <= 0 || packed_heads <= 0 || rows < 0 || columns < 0 || plane > limit ||
+       plane * packed_heads > limit || (batches > 1 && plane * heads > limit))
+        return std::nullopt;
+    return RandvalStrides{static_cast<int32_t>(plane * packed_heads),
+                          batches > 1 ? static_cast<int32_t>(plane * heads) : 0};
+}
 
 std::ostream& operator<<(std::ostream& stream, mode_enum mode)
 {
@@ -260,27 +287,39 @@ std::enable_if_t<std::is_integral_v<Int>> iota_shuffle(RandomAccessIterator firs
 
 namespace ck_tile
 {
+// qr_async assigns 16 bytes of a logical 16x64 tile to each lane. gfx938
+// half LitLts packs four consecutive query rows per lane.
+CK_TILE_HOST uint8_t reference_hcu_dropout_randval(uint64_t batch_head,
+                                                  uint64_t row,
+                                                  uint64_t col,
+                                                  uint64_t seed,
+                                                  uint64_t offset,
+                                                  bool lit_lts,
+                                                  DropoutThreshold threshold)
+{
+    const uint64_t lane = lit_lts ? col % 16 + 16 * ((row % 16) / 4) : row % 16 + 16 * (col % 4);
+    const uint64_t byte = lit_lts ? (row % 4) * 4 + (col % 64) / 16 : (col % 64) / 4;
+    const uint64_t tile = row / 16 | ((col / 64) << 32);
+    const philox ph{seed, offset + batch_head * 64 + lane};
+    return threshold.sample(ph, tile)[byte];
+}
+
 template <bool ReplayHcu = false, typename RandValOutputDataType>
 CK_TILE_HOST void reference_batched_dropout_randval(
     HostTensor<RandValOutputDataType>& randval_b_m_n,
     ck_tile::index_t batch,
     uint64_t drop_seed,
-    uint64_t drop_offset)
+    uint64_t drop_offset,
+    bool lit_lts = false,
+    DropoutThreshold threshold = {})
 {
     const ck_tile::index_t nheads = static_cast<ck_tile::index_t>(randval_b_m_n.get_length(0));
     randval_b_m_n.ForEach([&](auto& self, const auto& idx) {
-        const uint64_t batch_head = batch * nheads + idx[0];
+        const uint64_t batch_head = static_cast<uint64_t>(batch) * nheads + idx[0];
         if constexpr(ReplayHcu)
         {
-            // FP32 qr_async assigns 16 interleaved scores of each 16x64 QK tile
-            // to a lane. The Philox subsequence is the logical tile coordinate.
-            const uint64_t row  = idx[1];
-            const uint64_t col  = idx[2];
-            const uint64_t lane = row % 16 + 16 * (col % 4);
-            const uint64_t tile = row / 16 | ((col / 64) << 32);
-            alignas(uint32_t) uint8_t values[16];
-            philox{drop_seed, drop_offset + batch_head * 64 + lane}.get_random_16x8(values, tile);
-            self(idx) = static_cast<RandValOutputDataType>(values[(col % 64) / 4]);
+            self(idx) = static_cast<RandValOutputDataType>(reference_hcu_dropout_randval(
+                batch_head, idx[1], idx[2], drop_seed, drop_offset, lit_lts, threshold));
         }
         else
         {

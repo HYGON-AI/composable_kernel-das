@@ -4,10 +4,12 @@
 #pragma once
 
 #include <iostream>
-#include "fmha_fwd.hpp"
+#include "ck_tile/host/device_prop.hpp"
+#include "ck_tile/host/kernel_launch.hpp"
+#include "ck_tile/ops/fmha/block/block_masking.hpp"
 #include "ck_tile/ops/gemm/warp/warp_gemm_attribute_mmac_impl.hpp"
 
-namespace fmha_fp32 {
+namespace ck_tile::fmha_fp32 {
 
 // One wave owns all D output columns of its 16-row fragments. Keep Q, the
 // running softmax statistics and the output in registers across K/V tiles.
@@ -278,8 +280,8 @@ struct OnlineForward
         }
     }
 
-    template <typename Arch>
-    static float launch(const ck_tile::stream_config& s, const fmha_fwd_args& a)
+    template <typename Arch, typename Arguments>
+    static float launch(const ck_tile::stream_config& s, const Arguments& a)
     {
         const Args args{
             {static_cast<const float*>(a.q_ptr), a.stride_q, a.nhead_stride_q, a.batch_stride_q},
@@ -290,7 +292,7 @@ struct OnlineForward
             a.nhead_q / a.nhead_k, a.scale_s,
             ck_tile::make_generic_attention_mask_from_lr_window<Mask>(
                 a.window_size_left, a.window_size_right, a.seqlen_q, a.seqlen_k,
-                a.mask_type == static_cast<int>(mask_enum::mask_top_left))};
+                a.mask_type == static_cast<int>(GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT))};
         if(s.log_level_ > 0)
             std::cout << ", fmha_fwd_d" << D << (UseTF32 ? "_tf32" : "_fp32")
                       << "_batch_online_b" << Rows << "x" << N << (Waves == 4 ? "_w4" : "")
@@ -304,8 +306,8 @@ struct OnlineForward
 
 // Codegen selects only fixed-batch training traits with row-major V, LSE
 // and no bias, dropout or sink. Leave tails and padded inputs to CK Tile.
-template <typename Trait, typename Arch>
-float forward(const ck_tile::stream_config& s, fmha_fwd_args a)
+template <typename Trait, typename Arch, bool tf32, typename Arguments, typename Fallback>
+float forward(const ck_tile::stream_config& s, const Arguments& a, Fallback fallback)
 {
     constexpr int D       = Trait::HDim;
     constexpr bool masked = Trait::FmhaMask::IsMasking;
@@ -313,7 +315,6 @@ float forward(const ck_tile::stream_config& s, fmha_fwd_args a)
     // Keep the masked D128 tile small on gfx936 to avoid register spills.
     constexpr int width936 = masked ? 16 : (D == 64 ? 64 : 32);
     constexpr int width938 = D == 64 ? 16 : (masked ? 64 : 32);
-    constexpr bool tf32 = std::is_same_v<typename Trait::DataType, FmhaFwdTf32>;
     using Kernel = OnlineForward<D, masked, tf32 ? 16 : (gfx936 ? width936 : width938), tf32>;
     const auto queries    = static_cast<int64_t>(a.batch) * a.nhead_q * a.seqlen_q;
     if(a.hdim_q == D && a.hdim_v == D && a.seqlen_q >= 64 && a.seqlen_k >= 64 &&
@@ -360,7 +361,7 @@ float forward(const ck_tile::stream_config& s, fmha_fwd_args a)
         }
         return Kernel::template launch<Arch>(s, a);
     }
-    return fmha_fwd_<Trait, Arch>(s, a);
+    return fallback(s, a);
 }
 
-} // namespace fmha_fp32
+} // namespace ck_tile::fmha_fp32

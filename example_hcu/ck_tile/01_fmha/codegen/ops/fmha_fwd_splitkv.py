@@ -93,7 +93,7 @@ using fmha_pipeline_problem = ck_tile::BlockFmhaFwdSplitKVPipelineProblem<
     fmha_shape,
     {F_mode},
     fmha_variant_{F_idx},
-    fmha_mask_{F_idx},
+    {F_pipeline_mask},
     fmha_trait>;
 
 using fmha_pipeline = {F_pipeline}<
@@ -131,7 +131,8 @@ using trait_{F_idx} = fmha_fwd_splitkv_traits_<{F_hdim}, {F_dtype}, {F_mode}, {F
 namespace {{
 template <bool kHasUnevenSplits>
 void run_instance(const ck_tile::stream_config& s, fmha_fwd_splitkv_args a) {{
-    if constexpr ({F_bias} == ck_tile::BlockAttentionBiasEnum::NO_BIAS
+    // The merged decode kernel shares a single sink value across query heads.
+    if constexpr (!{F_sink} && {F_bias} == ck_tile::BlockAttentionBiasEnum::NO_BIAS
                   && (std::is_same_v<{F_mask}, ck_tile::SimplifiedGenericAttentionMask<false>>
                       || std::is_same_v<{F_mask}, FmhaMasks::NoMask>)) {{
         if (a.max_seqlen_q == 1 && a.nhead_k < a.nhead_q) {{
@@ -657,6 +658,9 @@ class FmhaFwdSplitKVKernel:
     @property
     def template(self) -> str:
         assert self.F_pipeline.F_lse == "t"
+        pipeline_mask = f"fmha_mask_{self.F_idx}"
+        if self.F_arch.needs_window_mask(self.F_dtype, self.F_pipeline.F_mask):
+            pipeline_mask = get_mask_map(self.mask_impl)["generic"]
         return FMHA_FWD_KERNEL_HEADER + FMHA_FWD_SPLITKV_KERNEL_BODY.format(
             F_idx=self.F_idx,
             F_arch=self.F_arch,
@@ -694,6 +698,7 @@ class FmhaFwdSplitKVKernel:
             F_sink=BOOL_MAP[self.F_pipeline.F_sink],
             F_pipeline_enum=PIPELINE_ENUM_MAP[self.F_pipeline.tag],
             F_mask=get_mask_map(self.mask_impl)[self.F_pipeline.F_mask],
+            F_pipeline_mask=pipeline_mask,
             F_mode=MODE_MAP[self.F_mode],
             F_pipeline=FMHA_FWD_SPLITKV_PIPELINE_MAP[self.F_pipeline.tag],
         )

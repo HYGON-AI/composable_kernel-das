@@ -364,6 +364,10 @@ struct fmha_fwd_args
 
     ck_tile::index_t block_scale_size_q;
     ck_tile::index_t block_scale_size_kv;
+
+    // Group randval output uses a local key index. If omitted, validate
+    // against the full physical storage length as a conservative bound.
+    ck_tile::index_t max_seqlen_k = -1;
 };
 
 struct fmha_fwd_pagedkv_args

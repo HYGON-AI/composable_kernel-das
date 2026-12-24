@@ -75,8 +75,11 @@ auto create_args(int argc, char* argv[])
                 "11939",
                 "random seed used for initializing input tensors. 0 for "
                 "non-deterministic seed")
-        .insert("p_drop", "0", "0~1 probability of dropout")
-        .insert("store_randval", "1", "FP32/TF32 validation: also save and check replayed dropout bytes")
+        .insert("p_drop", "0", "probability of dropout in [0, 1)")
+        .insert("store_randval", "", "check dropout bytes during validation when supported")
+        .insert("s_randval",
+                "",
+                "override store_randval for validation (0 skips the byte check, 1 requires it)")
         .insert("drop_seed", "1", "seed for dropout random number generator")
         .insert("drop_offset", "0", "offset for dropout random number generator")
         .insert(
@@ -143,6 +146,12 @@ auto run(const ck_tile::ArgParser& arg_parser)
                     ? std::optional<std::string>{arg_parser.get_str("jsonfile")}
                     : std::nullopt;
 
+    std::optional<bool> store_randval;
+    if(!arg_parser.get_str("s_randval").empty())
+        store_randval = arg_parser.get_bool("s_randval");
+    else if(!arg_parser.get_str("store_randval").empty())
+        store_randval = arg_parser.get_bool("store_randval");
+
     return fmha_bwd_run<DataTypeConfig>(mode,
                                         batch,
                                         nhead,
@@ -171,7 +180,7 @@ auto run(const ck_tile::ArgParser& arg_parser)
                                         stream_config,
                                         json,
                                         arg_parser.get_str("sink_regime"),
-                                        arg_parser.get_bool("store_randval"),
+                                        store_randval,
                                         data_type == "tf32");
 }
 
