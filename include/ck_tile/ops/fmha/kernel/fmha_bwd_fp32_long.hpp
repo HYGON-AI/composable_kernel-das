@@ -655,7 +655,7 @@ struct HeadBackward
         {
             __shared__ Vec prob[Parts][2][2][64];
             [[maybe_unused]] __shared__ Vec inputs[2][16][D / 4 + 1];
-            const int part   = Parts == 1 ? 0 : threadIdx.x / 128;
+            const int part   = Parts == 1 ? 0 : __builtin_amdgcn_readfirstlane(threadIdx.x / 128);
             const int wave   = Split1024 ? __builtin_amdgcn_readfirstlane(threadIdx.x / 64 % 2)
                                : Reuse   ? __builtin_amdgcn_readfirstlane(threadIdx.x / 64)
                                          : threadIdx.x / 64 % 2;
