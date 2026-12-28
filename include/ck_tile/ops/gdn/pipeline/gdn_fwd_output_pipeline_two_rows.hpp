@@ -29,10 +29,13 @@ CK_TILE_DEVICE void gdn_output_tiled_two_rows(
     static_assert(kValueTile == 32);
     static_assert((kValueDim / kValueTile) % kValueSplit == 0);
 
-    const ck_tile::index_t global_chunk = static_cast<ck_tile::index_t>(blockIdx.x);
+    // Vary heads within a chunk to keep adjacent CTAs on nearby token strips.
+    const ck_tile::index_t global_chunk = static_cast<ck_tile::index_t>(
+        Problem::kHeadFirst ? blockIdx.y : blockIdx.x);
     const ck_tile::index_t g_ratio = args.num_value_heads / args.num_qk_heads;
     const ck_tile::index_t groups_per_qh = g_ratio / GroupSize;
-    const ck_tile::index_t group_block = static_cast<ck_tile::index_t>(blockIdx.y);
+    const ck_tile::index_t group_block = static_cast<ck_tile::index_t>(
+        Problem::kHeadFirst ? blockIdx.x : blockIdx.y);
     const ck_tile::index_t physical_qh = group_block / groups_per_qh;
     // Adjacent linear workgroups otherwise walk chunks at a fixed q-head;
     // the 2-MiB H chunk stride repeatedly targets the same low cache-set bits.

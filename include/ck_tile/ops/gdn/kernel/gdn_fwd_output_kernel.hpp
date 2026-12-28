@@ -4,6 +4,8 @@
 
 #include "ck_tile/ops/gdn/pipeline/gdn_fwd_output_pipeline.hpp"
 
+#define CK_TILE_GDN_OUTPUT_HEAD_FIRST 1
+
 namespace gdn {
 
 template <typename DataType,
@@ -11,11 +13,15 @@ template <typename DataType,
           ck_tile::index_t ValueSplit = 1,
           bool PreshuffledH = false,
           bool TwoRows = false,
-          bool PairedEpilogue = false>
+          bool PairedEpilogue = false,
+          bool HeadFirst = false>
 struct GdnOutputTiledMmacFwdKernel
 {
+    static_assert(!HeadFirst || GroupSize > 1 || TwoRows,
+                  "Head-first grids require the two-row output pipeline");
     using Problem =
-        GdnOutputFwdProblem<DataType, GroupSize, ValueSplit, PreshuffledH, TwoRows, PairedEpilogue>;
+        GdnOutputFwdProblem<DataType, GroupSize, ValueSplit, PreshuffledH, TwoRows, PairedEpilogue,
+                            HeadFirst>;
     using Pipeline = GdnOutputFwdPipeline<Problem>;
     using Kargs    = typename Problem::Kargs;
 

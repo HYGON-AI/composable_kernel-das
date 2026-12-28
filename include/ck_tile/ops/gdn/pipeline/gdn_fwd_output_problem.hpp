@@ -39,7 +39,8 @@ template <typename DataType_,
           ck_tile::index_t ValueSplit_ = 1,
           bool PreshuffledH_ = false,
           bool TwoRows_ = false,
-          bool PairedEpilogue_ = false>
+          bool PairedEpilogue_ = false,
+          bool HeadFirst_ = false>
 struct GdnOutputFwdProblem
 {
     using Config   = GdnOutputFwdConfig;
@@ -51,6 +52,9 @@ struct GdnOutputFwdProblem
     static constexpr bool kPreshuffledH = PreshuffledH_;
     static constexpr bool kTwoRows = TwoRows_;
     static constexpr bool kPairedEpilogue = PairedEpilogue_;
+    // kHeadFirst swaps the two launch axes: blockIdx.x = q head,
+    // blockIdx.y = chunk (see gdn_fwd_output_pipeline_two_rows.hpp).
+    static constexpr bool kHeadFirst     = HeadFirst_;
     static constexpr ck_tile::index_t kChunkSize = Config::kChunkSize;
     static constexpr ck_tile::index_t kHeadDim   = Config::kHeadDim;
     static constexpr ck_tile::index_t kValueDim  = Config::kValueDim;
