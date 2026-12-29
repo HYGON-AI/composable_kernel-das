@@ -53,7 +53,7 @@ auto create_args(int argc, char* argv[])
                 "e(lementwise) or 1, elementwise bias with 1*1*s*s. e:1, 1*h*s*s. e:2, b*h*s*s\n"
                 "a(libi) or 2, alibi with 1*h. a:1, b*h")
         .insert("dbias", "0", "output bias gradient or not")
-        .insert("prec", "fp16", "data type. fp32/fp16/bf16")
+        .insert("prec", "fp16", "precision: fp32/tf32/fp16/bf16")
         .insert("mask",
                 "0",
                 "0: no mask, 1: top-left(same as 't'), 2:bottom-right(same as 'b')\n"
@@ -75,7 +75,11 @@ auto create_args(int argc, char* argv[])
                 "11939",
                 "random seed used for initializing input tensors. 0 for "
                 "non-deterministic seed")
-        .insert("p_drop", "0", "0~1 probability of dropout")
+        .insert("p_drop", "0", "probability of dropout in [0, 1)")
+        .insert("store_randval", "", "check dropout bytes during validation when supported")
+        .insert("s_randval",
+                "",
+                "override store_randval for validation (0 skips the byte check, 1 requires it)")
         .insert("drop_seed", "1", "seed for dropout random number generator")
         .insert("drop_offset", "0", "offset for dropout random number generator")
         .insert(
@@ -91,6 +95,8 @@ auto create_args(int argc, char* argv[])
                 "if set to 1 will use multi-buffer reduction strategy for dq, atomic operation "
                 "will not be used")
         .insert("sink_grad", "0", "if set to 1, compute and validate sink token gradient")
+        .insert("sink_regime", "sensitive",
+                "sink logits: sensitive [-1,1], neutral (-inf on alternating heads), saturated [30,60]")
         .insert("json", "0", "0: No Json, 1: Dump Results in Json format")
         .insert("jsonfile", "fmha_bwd.json", "json file name to dump results");
 
@@ -140,6 +146,12 @@ auto run(const ck_tile::ArgParser& arg_parser)
                     ? std::optional<std::string>{arg_parser.get_str("jsonfile")}
                     : std::nullopt;
 
+    std::optional<bool> store_randval;
+    if(!arg_parser.get_str("s_randval").empty())
+        store_randval = arg_parser.get_bool("s_randval");
+    else if(!arg_parser.get_str("store_randval").empty())
+        store_randval = arg_parser.get_bool("store_randval");
+
     return fmha_bwd_run<DataTypeConfig>(mode,
                                         batch,
                                         nhead,
@@ -166,7 +178,10 @@ auto run(const ck_tile::ArgParser& arg_parser)
                                         seed,
                                         do_validation,
                                         stream_config,
-                                        json);
+                                        json,
+                                        arg_parser.get_str("sink_regime"),
+                                        store_randval,
+                                        data_type == "tf32");
 }
 
 int main(int argc, char* argv[])
@@ -178,7 +193,7 @@ int main(int argc, char* argv[])
             return -1;
 
         const std::string data_type = arg_parser.get_str("prec");
-        if(data_type == "fp32")
+        if(data_type == "fp32" || data_type == "tf32")
         {
             return run<FmhaBwdFp32>(arg_parser) == bwd_result::success ? 0 : -2;
         }

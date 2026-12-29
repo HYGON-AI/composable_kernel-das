@@ -133,6 +133,7 @@ struct mask_info
                 }
                 else if(t == "g")
                 {
+                    v1        = std::stoi(v.substr(found_1 + 1));
                     tmp.type  = mask_enum::window_generic;
                     tmp.y     = v0;
                     tmp.x     = v1;

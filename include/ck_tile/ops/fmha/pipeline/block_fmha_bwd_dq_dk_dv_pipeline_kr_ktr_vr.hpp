@@ -8,6 +8,7 @@
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_bias_enum.hpp"
 #include "ck_tile/ops/fmha/block/block_dropout.hpp"
+#include "ck_tile/ops/fmha/block/fp16_score_gradient.hpp"
 #include "ck_tile/ops/fmha/pipeline/block_fmha_bwd_pipeline_default_policy.hpp"
 #include "ck_tile/ops/reduce/block/block_reduce.hpp"
 
@@ -72,7 +73,17 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
     static constexpr index_t kQKHeaddim = BlockFmhaShape::kQKHeaddim;
     static constexpr index_t kVHeaddim  = BlockFmhaShape::kVHeaddim;
 
+    const ODataType* o_ptr = nullptr;
+    index_t stride_o = 0, rows_o = 0, cols_o = 0;
+
     static constexpr bool kIsGroupMode     = Problem::kIsGroupMode;
+    // Batch and Group use the same HCU MMAC and LDS layouts on both targets.
+#if defined(__gfx936__) || defined(__gfx938__)
+    static constexpr bool kStableHalf = std::is_same_v<GemmDataType, fp16_t> ||
+                                        std::is_same_v<GemmDataType, bf16_t>;
+#else
+    static constexpr bool kStableHalf = false;
+#endif
     static constexpr bool kPadSeqLenQ      = Problem::kPadSeqLenQ;
     static constexpr bool kPadSeqLenK      = Problem::kPadSeqLenK;
     static constexpr bool kPadHeadDimQ     = Problem::kPadHeadDimQ;
@@ -184,22 +195,26 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
         const auto k_origin = k_dram_window.get_window_origin();
         // Early termination
-        const auto [seqlen_q_start, seqlen_q_end] =
-            mask.GetTileRangeAlongY(k_origin.at(number<0>{}), number<kM0>{}, number<kN0>{});
+        const auto [seqlen_q_start, seqlen_q_end] = [&]() {
+            if constexpr(kHasBiasGrad && FmhaMask::IsMasking)
+            {
+                // Every dBias entry has a single owner, including fully masked tiles.
+                // Process those rows so they are explicitly written as zero.
+                const auto rows = q_dram_block_window_tmp.get_bottom_tensor_view()
+                                      .get_tensor_descriptor()
+                                      .get_length(number<0>{});
+                return make_tuple(index_t{0}, rows);
+            }
+            else
+                return mask.GetTileRangeAlongY(k_origin.at(number<0>{}), number<kM0>{}, number<kN0>{});
+        }();
 
         const auto num_total_loop = integer_divide_ceil(seqlen_q_end - seqlen_q_start, kM0);
 
-        // check early exit if masked and no work to do.
-        if constexpr(FmhaMask::IsMasking)
-        {
-            if(num_total_loop <= 0)
-            {
-                // Note: here dk_acc&dv_acc are all cleard, return it
-                // Note: v loaded but no fence, ignore it.
-                return make_tuple(gemm_3.MakeCOutputBlockTile(dk_acc),
-                                  gemm_1.MakeCOutputBlockTile(dv_acc));
-            }
-        }
+        // Empty query groups and fully masked tiles contribute zero dK and dV.
+        if(num_total_loop <= 0)
+            return make_tuple(gemm_3.MakeCOutputBlockTile(dk_acc),
+                              gemm_1.MakeCOutputBlockTile(dv_acc));
         KDataType* k_lds_ptr =
             static_cast<KDataType*>(static_cast<void*>(static_cast<char*>(smem_ptr)));
         auto k_lds = make_tensor_view<address_space_enum::lds>(
@@ -284,6 +299,49 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
         auto v_reg_tensor = load_tile(v_lds_read_window);
         block_sync_lds();
+
+        if constexpr(kStableHalf)
+        {
+            // The softmax Jacobian annihilates a constant shift of K in dQ.
+            // Center a column only when every difference is exactly representable
+            // (Sterbenz's lemma). Check the entire sequence so every K tile uses
+            // the same origin, stopping at the first incompatible key.
+            static_assert(kQKHeaddim <= kBlockSize);
+            if(threadIdx.x < kQKHeaddim)
+            {
+                const auto& view = k_dram_block_window_tmp.get_bottom_tensor_view();
+                auto key = [&](index_t i) {
+                    const auto coord = make_tensor_coordinate(
+                        view.get_tensor_descriptor(), make_multi_index(i, index_t(threadIdx.x)));
+                    using Scalar = thread_buffer<KDataType, 1>;
+                    const auto value = view.template get_vectorized_elements<Scalar>(coord, 0);
+                    return type_convert<float>(value[number<0>{}]);
+                };
+                float pivot = mask.GetKeyLength() > 0 ? key(0) : 0.f;
+                const float lo = fminf(pivot * 0.5f, pivot * 2.f);
+                const float hi = fmaxf(pivot * 0.5f, pivot * 2.f);
+                for(index_t i = 1; __builtin_fabsf(pivot) > 0.f && i < mask.GetKeyLength(); ++i)
+                {
+                    const float x = key(i);
+                    if(x < lo || x > hi)
+                        pivot = 0.f;
+                }
+                k_lds_ptr[threadIdx.x] = type_convert<KDataType>(pivot);
+            }
+            block_sync_lds();
+            constexpr auto spans = decltype(kt_reg_tensor)::get_distributed_spans();
+            sweep_tile_span(spans[number<0>{}], [&](auto i) {
+                sweep_tile_span(spans[number<1>{}], [&](auto j) {
+                    constexpr auto idx = make_tuple(i, j);
+                    const auto xy = get_x_indices_from_distributed_indices(
+                        kt_reg_tensor.get_tile_distribution(), idx);
+                    kt_reg_tensor(idx) = type_convert<KDataType>(
+                        type_convert<float>(kt_reg_tensor[idx]) -
+                        type_convert<float>(k_lds_ptr[xy.at(number<0>{})]));
+                });
+            });
+            block_sync_lds();
+        }
         //---------------------------- Loop Load in ----------------------------//
         // Q: HBM ->Reg ->LDS
         auto q_dram_window =
@@ -425,36 +483,6 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
 
         auto dst_reg_tensor = make_static_distributed_tensor<GemmDataType>(
             Policy::template MakeSGradTRegSliceBlockDescriptor<Problem>());
-        // Bias: HBM ->Reg ->Reg ->LDS
-        const auto bias_origin = bias_dram_block_window_tmp.get_window_origin();
-
-        auto bias_dram_window =
-            make_tile_window(bias_dram_block_window_tmp.get_bottom_tensor_view(),
-                             bias_dram_block_window_tmp.get_window_lengths(),
-                             {seqlen_q_start, bias_origin.at(number<1>{})},
-                             Policy::template MakeBiasTileDistribution<Problem>());
-
-        BiasDataType* bias_lds_ptr = static_cast<BiasDataType*>(static_cast<void*>(
-            static_cast<char*>(smem_ptr) + Policy::template GetSmemSizeQT<Problem>() +
-            Policy::template GetSmemSizeOGrad<Problem>() +
-            Policy::template GetSmemSizeOGradT<Problem>() +
-            Policy::template GetSmemSizeQ<Problem>() + Policy::template GetSmemSizeLSE<Problem>() +
-            Policy::template GetSmemSizeD<Problem>()));
-
-        auto bias_lds = make_tensor_view<address_space_enum::lds>(
-            bias_lds_ptr, Policy::template MakeBiasLdsBlockDescriptor<Problem>());
-
-        auto bias_lds_write_window =
-            make_tile_window(bias_lds, make_tuple(number<kM0>{}, number<kN0>{}), {0, 0});
-
-        auto bias_s_lds_read_window =
-            make_tile_window(bias_lds_write_window.get_bottom_tensor_view(),
-                             bias_lds_write_window.get_window_lengths(),
-                             bias_lds_write_window.get_window_origin(),
-                             Policy::template MakeBiasSTileDistribution<decltype(gemm_0)>());
-
-        static_assert(std::is_same_v<BiasDataType, BiasGradDataType>,
-                      "BiasDataType and BiasGradDataType should be the same!");
 
         // LSE: HBM -> LDS ->Reg
         auto lse_dram_window = make_tile_window(
@@ -502,8 +530,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
         auto randval_dram_window = dropout.template MakeRandvalDramWindow<decltype(gemm_0), false>(
             randval_dram_block_window_tmp, seqlen_q_start);
 
-        // BiasGrad
-        // Reg ->LDS ->Reg ->HBM
+        // dBias uses the same logical (query, key) layout as dS.
         const auto dbias_origin = dbias_dram_block_window_tmp.get_window_origin();
 
         auto dbias_dram_window =
@@ -515,12 +542,6 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             make_tile_window(debug_dump_dram_block_window_tmp.get_bottom_tensor_view(),
                              debug_dump_dram_block_window_tmp.get_window_lengths(),
                              {seqlen_q_start, dbias_origin.at(number<1>{})}); // M/N
-
-        auto dbias_lds_read_window =
-            make_tile_window(bias_lds,
-                             make_tuple(number<kM0>{}, number<kN0>{}),
-                             {0, 0},
-                             Policy::template MakeShuffledBiasTileDistribution<Problem>());
 
         // ----------------------------Loop write out------------------------------//
         auto dq_dram_window = make_tile_window(dq_dram_block_window_tmp.get_bottom_tensor_view(),
@@ -538,6 +559,12 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
         static_assert(kVHeaddim >= kK2, "kVHeaddim should be equal or greater than kK2");
         static_assert(kM0 == kK3, "kM0 should equal to kK3");
         constexpr index_t k4_loops = kN0 / kK4;
+
+        using Grad = fmha_half::Fp16ScoreGradient;
+        constexpr bool kStableFp16 = kStableHalf && std::is_same_v<GemmDataType, fp16_t>;
+        constexpr float kGradScale = kStableFp16 ? Grad::scale : 1.f;
+        constexpr float kWeightScale = kStableFp16 ? fmha_half::kDropoutWeightScale<GemmDataType> : 1.f;
+        const float qk_post_scale = (FmhaDropout::IsDropout ? scale_rp_undrop : raw_scale) / kGradScale;
 
         clear_tile(dv_acc);
         clear_tile(dk_acc);
@@ -579,12 +606,69 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             store_tile(shuffled_q_lds_write_window, shuffled_q_block_tile);
 
             store_tile(lse_lds_write_window, lse_block_tile);
+            auto d_block_tile = load_tile(d_dram_window);
+            move_tile_window(d_dram_window, {kM0});
+            store_tile(d_lds_write_window, d_block_tile);
+            auto do_block_tile = load_tile(do_dram_window);
+            move_tile_window(do_dram_window, {kM0, 0});
 
+            // Match the packed backward risk test. Rounding O can perturb D by
+            // u * sum(abs(O*dO)), even when D itself is tiny. Each key block
+            // votes from the same query-side data. Reuse the Q barriers and
+            // the unused dO buffer to broadcast the decision to every wave.
+            if constexpr(kStableHalf && BiasEnum == BlockAttentionBiasEnum::NO_BIAS)
+            {
+                bool risk = false;
+                if(o_ptr != nullptr && mask.GetKeyLength() > kN0)
+                {
+                    const auto view = make_naive_tensor_view<address_space_enum::global>(
+                        o_ptr, make_tuple(rows_o, cols_o), make_tuple(stride_o, 1),
+                        number<kAlignmentOGrad>{}, number<1>{});
+                    const auto shape = make_tuple(number<kM0>{}, number<kVHeaddim>{});
+                    const auto padded = pad_tensor_view(
+                        view, shape, sequence<kPadSeqLenQ, kPadHeadDimV>{});
+                    const auto window = make_tile_window(
+                        padded, shape, {seqlen_q_step, 0}, do_block_tile.get_tile_distribution());
+                    const auto out = load_tile(window);
+                    constexpr auto dims = decltype(do_block_tile)::get_distributed_spans();
+                    constexpr index_t lanes = kVHeaddim / Policy::template GetAlignmentOGrad<Problem>();
+                    sweep_tile_span(dims[number<0>{}], [&](auto i) {
+                        float dot = 0.f, magnitude = 0.f, peak = 0.f, q_peak = 0.f;
+                        sweep_tile_span(dims[number<1>{}], [&](auto j) {
+                            constexpr auto ij = make_tuple(i, j);
+                            const float product = type_convert<float>(out[ij]) *
+                                                  type_convert<float>(do_block_tile[ij]);
+                            dot += product;
+                            magnitude += __builtin_fabsf(product);
+                            peak = fmaxf(peak, __builtin_fabsf(product));
+                            if constexpr(kQKHeaddim == kVHeaddim)
+                                q_peak = fmaxf(q_peak, __builtin_fabsf(type_convert<float>(q_block_tile[ij])));
+                        });
+#pragma unroll
+                        for(index_t j = lanes / 2; j > 0; j /= 2)
+                        {
+                            dot += __shfl_xor(dot, j, lanes);
+                            magnitude += __shfl_xor(magnitude, j, lanes);
+                        }
+                        risk |= fmha_half::revisit_dot<GemmDataType>(
+                            dot, magnitude, peak, q_peak, raw_scale);
+                    });
+                }
+                const bool any = __ballot(risk) != 0;
+                if(threadIdx.x % 64 == 0)
+                    do_lds_ptr[threadIdx.x / 64] = type_convert<OGradDataType>(any ? 1.f : 0.f);
+            }
             block_sync_lds();
 
             auto q_reg_tensor = load_tile(q_lds_read_window);
             auto lse          = load_tile(lse_lds_read_window);
-
+            [[maybe_unused]] bool large_inputs = false;
+            if constexpr(kStableHalf && BiasEnum == BlockAttentionBiasEnum::NO_BIAS)
+            {
+#pragma unroll
+                for(index_t i = 0; i < kBlockSize / 64; ++i)
+                    large_inputs |= type_convert<float>(do_lds_ptr[i]) > 0.f;
+            }
             block_sync_lds();
 
             if(debug_dump_mode == 14)
@@ -606,42 +690,6 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             gemm_0(s_acc, q_reg_tensor, k_reg_tensor);
 
             // STAGE 2, Scale, Add bias, Mask, Softmax, Dropout
-            if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
-            {
-                const auto bias_tile    = load_tile(bias_dram_window);
-                auto shuffled_bias_tile = make_static_distributed_tensor<BiasDataType>(
-                    Policy::template MakeShuffledBiasTileDistribution<Problem>());
-                shuffle_tile(shuffled_bias_tile, bias_tile);
-                store_tile(bias_lds_write_window, shuffled_bias_tile);
-                block_sync_lds();
-                auto bias_s_tile = load_tile(bias_s_lds_read_window);
-                tile_elementwise_inout(
-                    [&](auto& x, const auto& y) {
-                        x = scale * x + log2e_v<AccDataType> * type_convert<AccDataType>(y);
-                    },
-                    s_acc,
-                    bias_s_tile);
-                move_tile_window(bias_dram_window, {kM0, 0});
-                __builtin_amdgcn_sched_barrier(0);
-            }
-            else if constexpr(BiasEnum == BlockAttentionBiasEnum::ALIBI)
-            {
-                constexpr auto s_spans = decltype(s_acc)::get_distributed_spans();
-                sweep_tile_span(s_spans[number<0>{}], [&](auto idx0) {
-                    sweep_tile_span(s_spans[number<1>{}], [&](auto idx1) {
-                        const auto tile_idx = get_x_indices_from_distributed_indices(
-                            s_acc.get_tile_distribution(), make_tuple(idx0, idx1));
-
-                        const auto row = seqlen_q_step + tile_idx.at(number<0>{});
-                        const auto col = k_origin.at(number<0>{}) + tile_idx.at(number<1>{});
-                        constexpr auto i_j_idx = make_tuple(idx0, idx1);
-
-                        s_acc(i_j_idx) *= scale;
-                        position_encoding.update(s_acc(i_j_idx), row, col);
-                    });
-                });
-            }
-
             if(debug_dump_mode == 3)
             {
                 const auto debug_tile = tile_elementwise_in(
@@ -679,15 +727,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                 sweep_tile_span(p_spans[number<1>{}], [&](auto idx1) {
                     constexpr auto i_j_idx = make_tuple(idx0, idx1);
 
-                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS ||
-                                 BiasEnum == BlockAttentionBiasEnum::ALIBI)
-                    {
-                        p(i_j_idx) = exp2(s_acc[i_j_idx] - row_lse);
-                    }
-                    else
-                    {
-                        p(i_j_idx) = exp2(scale * s_acc[i_j_idx] - row_lse);
-                    }
+                    p(i_j_idx) = exp2(scale * s_acc[i_j_idx] - row_lse);
                 });
             });
 
@@ -697,9 +737,37 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             // 因此在 output-layout 中重新计算 P（而非使用内部 layout 的 p/p_gemm）。
             // 1. s_acc → s_out_main（output-layout）
             // 2. LSE 通过 stride-0 2D LDS 视图广播到 s_out_main 分布
-            // 3. p_out_main = exp2(scale * s_out_main - log2e * lse_bcast_main)
+            // 3. p_out_main = exp2(mask(scale * QK^T + bias) - log2e * lse_bcast_main)
             // 4. p_out_gemm_main = cast_tile<GemmDataType>(p_out_main)，供后续 G1/dS 使用
             auto s_out_main = gemm_0.MakeCOutputBlockTile(s_acc);
+            if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
+            {
+                // Read bias directly in MMAC output order. The accumulator order differs
+                // from the logical (query, key) coordinates used by the bias tensor.
+                auto bias_window = make_tile_window(
+                    bias_dram_block_window_tmp.get_bottom_tensor_view(),
+                    bias_dram_block_window_tmp.get_window_lengths(),
+                    {seqlen_q_step, k_origin.at(number<0>{})},
+                    s_out_main.get_tile_distribution());
+                const auto bias_tile = load_tile(bias_window);
+                tile_elementwise_inout(
+                    [&](auto& x, const auto& y) {
+                        x = scale * x + log2e_v<AccDataType> * type_convert<AccDataType>(y);
+                    },
+                    s_out_main,
+                    bias_tile);
+            }
+            else if constexpr(kStableHalf && BiasEnum == BlockAttentionBiasEnum::NO_BIAS)
+            {
+                tile_elementwise_inout(
+                    [raw_scale](auto& x) { x = fmha_half::scaled_logit(x, raw_scale); }, s_out_main);
+            }
+            else
+            {
+                // Scale before masking. Multiplying a masked -inf by a negative
+                // scale would turn it into +inf and corrupt the gradients.
+                tile_elementwise_inout([&scale](auto& x) { x *= scale; }, s_out_main);
+            }
             if constexpr(kPadSeqLenK || FmhaMask::IsMasking)
             {
                 bool need_perpixel_check = mask.IsEdgeTile(
@@ -733,24 +801,216 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                     constexpr auto i_j_idx = make_tuple(idx0, idx1);
                     const auto row_lse =
                         log2e_v<LSEDataType> * get_validated_lse(lse_bcast_main[i_j_idx]);
-                    p_out_main(i_j_idx) = exp2(scale * s_out_main[i_j_idx] - row_lse);
+                    // MMAC accumulator coordinates are not logical (query, key) coordinates.
+                    // Apply ALiBi once, after the output permutation, in the same log2 units
+                    // as the scaled dot product and the broadcast LSE.
+                    auto score = s_out_main[i_j_idx];
+                    if constexpr(BiasEnum == BlockAttentionBiasEnum::ALIBI)
+                    {
+                        const auto tile_idx = get_x_indices_from_distributed_indices(
+                            s_out_main.get_tile_distribution(), i_j_idx);
+                        const auto row = seqlen_q_step + tile_idx.at(number<0>{});
+                        const auto col = k_origin.at(number<0>{}) + tile_idx.at(number<1>{});
+                        position_encoding.update(score, row, col);
+                    }
+                    if constexpr(kStableHalf && BiasEnum == BlockAttentionBiasEnum::NO_BIAS)
+                        p_out_main(i_j_idx) = exp2((score - get_validated_lse(lse_bcast_main[i_j_idx])) *
+                                                   log2e_v<LSEDataType>);
+                    else
+                        p_out_main(i_j_idx) = exp2(score - row_lse);
                 });
             });
+            if constexpr(kStableHalf && BiasEnum == BlockAttentionBiasEnum::NO_BIAS)
+            {
+                // Below this threshold the FP32 LSE retains at least 13 fractional
+                // bits. Above it, recover max and sum separately in score units.
+                // All waves read the same contiguous row of LSEs before voting.
+                constexpr index_t lanes = kN0 / 2 < 64 ? kN0 / 2 : 64;
+                constexpr index_t width = kN0 / 2;
+                static_assert(kM0 <= 64 && kN0 % 2 == 0 && width % lanes == 0 &&
+                              kBlockSize % lanes == 0);
+                static_assert(Policy::template GetSmemSizeQ<Problem>() >= 2 * kM0 * sizeof(float));
+                const auto columns = mask.GetKeyLength();
+                const index_t lane = threadIdx.x % 64;
+                // A rounded forward O can cancel exactly in dot(O,dO) while
+                // sum(P*dP) is nonzero. Revisit long rows only when their
+                // statistics indicate a loss of precision. Ignore padding.
+                constexpr bool can_replay = !FmhaDropout::IsDropout || FmhaDropout::IsLoadRandval ||
+                    std::is_same_v<FmhaDropout, BlockDropoutBwdReplayHcu<false>> ||
+                    std::is_same_v<FmhaDropout, BlockDropoutBwdReplayHcu<true>>;
+                bool revisit = false;
+                if(lane < kM0 && lse_lds_ptr[lane] > -numeric<float>::infinity())
+                {
+                    const auto norm = __builtin_fabsf(lse_lds_ptr[lane]);
+                    const auto delta = __builtin_fabsf(d_lds_ptr[lane]);
+                    // Adjacent queries with matching statistics can accumulate
+                    // coherent rounding error in dK. Ignore padded rows.
+                    const auto other = lane ^ 1;
+                    const bool repeated = seqlen_q_step + other < rows_o &&
+                                          __float_as_uint(lse_lds_ptr[lane]) == __float_as_uint(lse_lds_ptr[other]) &&
+                                          __float_as_uint(d_lds_ptr[lane]) == __float_as_uint(d_lds_ptr[other]);
+                    revisit = norm >= 0x1p10f || (can_replay && columns > kN0 &&
+                        (large_inputs || repeated || delta >= 16.f));
+                }
+                if(debug_dump_mode == 0 && __ballot(revisit) != 0)
+                {
+                    // Q is already in registers. Keep its transpose live for dK.
+                    auto* maxima = reinterpret_cast<float*>(q_lds_ptr);
+                    auto* sums = maxima + kM0;
+                    auto* left = reinterpret_cast<float*>(do_lds_ptr);
+                    auto* right = reinterpret_cast<float*>(ds_lds_ptr);
+                    auto visit = [&](auto op) {
+                        sweep_tile_span(p_out_main_spans[number<0>{}], [&](auto i) {
+                            sweep_tile_span(p_out_main_spans[number<1>{}], [&](auto j) {
+                                constexpr auto idx = make_tuple(i, j);
+                                const auto xy = get_x_indices_from_distributed_indices(
+                                    s_out_main.get_tile_distribution(), idx);
+                                op(idx, xy.at(number<0>{}), xy.at(number<1>{}));
+                            });
+                        });
+                    };
+                    const auto grad_window = make_tile_window(
+                        do_dram_block_window_tmp.get_bottom_tensor_view(),
+                        make_tuple(number<kM0>{}, number<kK2>{}),
+                        {seqlen_q_step, 0}, Policy::template MakeOGradRegSliceBlockDescriptor<Problem>());
+                    const auto grad = load_tile(grad_window);
+                    for(index_t start = 0; start < columns; start += kN0)
+                    {
+                        // GEMM0 uses exactly the same reduction order as the local
+                        // tile. Load other K tiles directly in register distribution
+                        // to keep the row statistics and Q transpose intact.
+                        auto scores = s_out_main;
+                        if(start != k_origin.at(number<0>{}))
+                        {
+                            auto keys = make_tile_window(
+                                k_dram_block_window_tmp.get_bottom_tensor_view(),
+                                make_tuple(number<kN0>{}, number<kK0>{}),
+                                {start, 0}, Policy::template MakeKRegBlockDescriptor<Problem>());
+                            auto acc = SPBlockTileType{};
+                            clear_tile(acc);
+                            const auto other_k = load_tile(keys);
+                            gemm_0(acc, q_reg_tensor, other_k);
+                            scores = gemm_0.MakeCOutputBlockTile(acc);
+                            visit([&](auto idx, index_t row, index_t col) {
+                                scores(idx) = mask.IsOutOfBound(seqlen_q_step + row, start + col)
+                                                  ? -numeric<float>::infinity()
+                                                  : fmha_half::scaled_logit(scores[idx], raw_scale);
+                            });
+                        }
+                        visit([&](auto idx, index_t row, index_t col) {
+                            (col < width ? left : right)[row * width + col % width] = scores[idx];
+                        });
+                        block_sync_lds();
+                        for(index_t row = threadIdx.x / lanes; row < kM0; row += kBlockSize / lanes)
+                        {
+                            const auto idx = row * width + threadIdx.x % lanes;
+                            const float prev = start == 0 ? -numeric<float>::infinity() : maxima[row];
+                            const float sum_prev = start == 0 ? 0.f : sums[row];
+                            float top = prev;
+#pragma unroll
+                            for(index_t j = 0; j < width; j += lanes)
+                                top = fmaxf(top, fmaxf(left[idx + j], right[idx + j]));
+#pragma unroll
+                            for(index_t j = lanes / 2; j > 0; j /= 2)
+                                top = fmaxf(top, __shfl_xor(top, j, lanes));
+                            const float shift = top <= -numeric<float>::infinity() ? 0.f : top;
+                            float sum = 0.f;
+#pragma unroll
+                            for(index_t j = 0; j < width; j += lanes)
+                            {
+                                sum += exp2((left[idx + j] - shift) * log2e_v<float>);
+                                sum += exp2((right[idx + j] - shift) * log2e_v<float>);
+                            }
+#pragma unroll
+                            for(index_t j = lanes / 2; j > 0; j /= 2)
+                                sum += __shfl_xor(sum, j, lanes);
+                            if(threadIdx.x % lanes == 0)
+                            {
+                                maxima[row] = top;
+                                const auto rescale = exp2((prev - shift) * log2e_v<float>);
+                                sums[row] = sum_prev * rescale + sum;
+                                if constexpr(can_replay)
+                                    d_lds_ptr[row] = start == 0 ? 0.f : d_lds_ptr[row] * rescale;
+                            }
+                        }
+                        block_sync_lds();
+                        if constexpr(can_replay)
+                        {
+                            // Accumulate the numerator in the same units as the
+                            // running softmax denominator. Never store random
+                            // bytes for a tile owned by a different block.
+                            visit([&](auto idx, index_t row, index_t) {
+                                scores(idx) = sums[row] > 0.f
+                                    ? exp2((scores[idx] - maxima[row]) * log2e_v<float>) : 0.f;
+                            });
+                            if constexpr(FmhaDropout::IsDropout)
+                            {
+                                if constexpr(std::is_same_v<FmhaDropout, BlockDropoutBwdReplayHcu<true>>)
+                                {
+                                    const BlockDropoutBwdReplayHcu<false> replay(
+                                        0, 0, 1, dropout.seed_, dropout.offset_, 1.f, dropout.threshold_);
+                                    replay.template Run<decltype(gemm_0), RandValOutputDataType>(
+                                        seqlen_q_step, start, scores, randval_dram_window);
+                                }
+                                else
+                                    dropout.template Run<decltype(gemm_0), RandValOutputDataType>(
+                                        seqlen_q_step, start, scores, randval_dram_window);
+                            }
+                            auto values = make_tile_window(
+                                v_dram_block_window_tmp.get_bottom_tensor_view(),
+                                make_tuple(number<kN0>{}, number<kK2>{}),
+                                {start, 0}, Policy::template MakeVRegBlockDescriptor<Problem>());
+                            const auto grad_p = gemm_2.MakeCOutputBlockTile(gemm_2(grad, load_tile(values)));
+                            visit([&](auto idx, index_t row, index_t col) {
+                                (col < width ? left : right)[row * width + col % width] =
+                                    fmaxf(scores[idx], 0.f) * grad_p[idx];
+                            });
+                            block_sync_lds();
+                            for(index_t row = threadIdx.x / lanes; row < kM0; row += kBlockSize / lanes)
+                            {
+                                const auto idx = row * width + threadIdx.x % lanes;
+                                float dot = 0.f;
+#pragma unroll
+                                for(index_t j = 0; j < width; j += lanes)
+                                    dot += left[idx + j] + right[idx + j];
+#pragma unroll
+                                for(index_t j = lanes / 2; j > 0; j /= 2)
+                                    dot += __shfl_xor(dot, j, lanes);
+                                if(threadIdx.x % lanes == 0)
+                                {
+                                    dot += d_lds_ptr[row];
+                                    if(start + kN0 >= columns)
+                                        dot = sums[row] > 0.f ? dot / sums[row] : 0.f;
+                                    d_lds_ptr[row] = dot;
+                                }
+                            }
+                            block_sync_lds();
+                        }
+                    }
+                    visit([&](auto idx, index_t row, index_t) {
+                        p_out_main(idx) = sums[row] > 0.f
+                                             ? exp2((s_out_main[idx] - maxima[row]) * log2e_v<float>) /
+                                                   sums[row]
+                                             : 0.f;
+                    });
+                    block_sync_lds();
+                }
+            }
             if constexpr(FmhaDropout::IsDropout)
             {
                 dropout.template Run<decltype(gemm_0), RandValOutputDataType>(
                     seqlen_q_step, k_origin.at(number<0>{}), p_out_main, randval_dram_window);
             }
             const auto p_out_gemm_main = [&]() {
-                if constexpr(FmhaDropout::IsDropout)
+                if constexpr(FmhaDropout::IsDropout || kStableFp16)
                 {
                     return tile_elementwise_in(
-                        [](const auto& x) { return type_convert<GemmDataType>(x > 0.f ? x : 0.f); },
+                        [](const auto& x) { return type_convert<GemmDataType>(x > 0.f ? x * kWeightScale : 0.f); },
                         p_out_main);
                 }
                 else
                 {
-                    return cast_tile<GemmDataType>(p_out_main);
+                    return cast_tile<GemmDataType, !kIsGroupMode>(p_out_main);
                 }
             }();
 
@@ -821,17 +1081,9 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             }
 
             // STAGE 3, P^T@OGrad^T Gemm1
-            auto do_block_tile = load_tile(do_dram_window);
-            move_tile_window(do_dram_window, {kM0, 0});
-
-            auto d_block_tile = load_tile(d_dram_window);
-            move_tile_window(d_dram_window, {kM0});
-
             store_tile(do_lds_window, do_block_tile);
             shuffle_tile(shuffled_do_block_tile, do_block_tile);
             store_tile(shuffled_do_lds_write_window, shuffled_do_block_tile);
-
-            store_tile(d_lds_write_window, d_block_tile);
 
             block_sync_lds();
 
@@ -862,12 +1114,12 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             }
 
             gemm_1(dv_acc, pt_reg_tensor, dot_reg_tensor);
-            if constexpr(std::is_same_v<GemmDataType, bf16_t>)
+            if constexpr(std::is_same_v<GemmDataType, bf16_t> || kStableFp16)
             {
-                // Accumulate the residual discarded when P is rounded to BF16.
+                // Inverted dropout amplifies rounding errors in P^T @ dO.
                 const auto p_residual = tile_elementwise_in(
                     [](const auto& full, const auto& rounded) {
-                        return type_convert<GemmDataType>((full > 0.f ? full : 0.f) -
+                        return type_convert<GemmDataType>((full > 0.f ? full * kWeightScale : 0.f) -
                                                           type_convert<float>(rounded));
                     }, p_out_main, p_out_gemm_main);
                 block_sync_lds();
@@ -1042,6 +1294,52 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             // 注意：此前在内部 C layout 中直接用 d[idx0] 广播 D，idx0 在 output-layout
             // 下不再对应逻辑行，导致 dS 约 93% wrong。stride-0 LDS 广播解决了此问题。
             const auto dp_out = gemm_2.MakeCOutputBlockTile(dp_acc);
+            // If this block owns all keys, reduce P*dP directly. In particular,
+            // large scales amplify the rounding error in dot(round(O), dO).
+            // dO and dS are both free here. Use half of the columns in each
+            // region and sum in key order without atomics or extra LDS.
+            if constexpr(kStableHalf)
+            {
+                const auto columns = k_dram_block_window_tmp.get_bottom_tensor_view()
+                                         .get_tensor_descriptor().get_length(number<0>{});
+                if(columns <= kN0 && debug_dump_mode == 0)
+                {
+                    constexpr index_t width = kN0 / 2;
+                    constexpr auto bytes = kM0 * width * sizeof(float);
+                    static_assert(kN0 % 2 == 0 && kM0 <= kBlockSize);
+                    static_assert(Policy::template GetSmemSizeSGrad<Problem>() >= bytes);
+                    static_assert(Policy::template GetSmemSizeOGrad<Problem>() +
+                                      Policy::template GetSmemSizeOGradT<Problem>() >= bytes);
+                    auto* left  = reinterpret_cast<float*>(do_lds_ptr);
+                    auto* right = reinterpret_cast<float*>(ds_lds_ptr);
+                    constexpr auto spans = decltype(dp_out)::get_distributed_spans();
+                    sweep_tile_span(spans[number<0>{}], [&](auto i) {
+                        sweep_tile_span(spans[number<1>{}], [&](auto j) {
+                            constexpr auto idx = make_tuple(i, j);
+                            const auto xy = get_x_indices_from_distributed_indices(
+                                dp_out.get_tile_distribution(), idx);
+                            const auto row = xy.at(number<0>{});
+                            const auto col = xy.at(number<1>{});
+                            // A negative probability denotes a dropped key.
+                            (col < width ? left : right)[row * width + col % width] =
+                                fmaxf(p_out_main[idx], 0.f) * dp_out[idx];
+                        });
+                    });
+                    block_sync_lds();
+                    if(threadIdx.x < kM0)
+                    {
+                        float sum = 0.f;
+#pragma unroll 4
+                        for(index_t j = 0; j < width; ++j)
+                        {
+                            const auto offset = threadIdx.x * width + j;
+                            sum += left[offset] + right[offset];
+                        }
+                        d_lds_ptr[threadIdx.x] = sum;
+                    }
+                    block_sync_lds();
+                }
+            }
             auto d_bcast_lds  = make_tensor_view<address_space_enum::lds>(
                 d_lds_ptr,
                 make_naive_tensor_descriptor(make_tuple(number<kM0>{}, number<kN0>{}),
@@ -1068,12 +1366,16 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                 });
             });
 
-            // Softmax over a single valid key is independent of Q and K.
-            set_tile_if(ds_out, 0.f, [&](auto tile_idx) {
-                const auto row = seqlen_q_step + tile_idx.at(number<0>{});
-                const auto range = mask.GetTileRangeAlongX(row, number<1>{}, number<1>{});
-                return range.at(number<1>{}) - range.at(number<0>{}) <= 1;
-            });
+            // Keep the low-precision single-key correction. For FP32, a learned
+            // sink can supply a second logit even when exactly one key is visible.
+            if constexpr(!std::is_same_v<QDataType, float>)
+            {
+                set_tile_if(ds_out, 0.f, [&](auto tile_idx) {
+                    const auto row = seqlen_q_step + tile_idx.at(number<0>{});
+                    const auto range = mask.GetTileRangeAlongX(row, number<1>{}, number<1>{});
+                    return range.at(number<1>{}) - range.at(number<0>{}) <= 1;
+                });
+            }
 
             if constexpr(kHasBiasGrad)
             {
@@ -1091,13 +1393,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                         return cast_tile<BiasGradDataType>(ds_out);
                     }
                 }();
-                store_tile(bias_lds_write_window, dbias);
-                block_sync_lds();
-                auto shuffled_dbias_tile = load_tile(dbias_lds_read_window);
-                auto dbias_tile          = make_static_distributed_tensor<BiasGradDataType>(
-                    Policy::template MakeBiasTileDistribution<Problem>());
-                shuffle_tile(dbias_tile, shuffled_dbias_tile);
-                store_tile(dbias_dram_window, dbias_tile);
+                store_tile(dbias_dram_window, dbias);
                 move_tile_window(dbias_dram_window, {kM0, 0});
                 __builtin_amdgcn_sched_barrier(0);
             }
@@ -1109,7 +1405,23 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             auto qt_reg_tensor = load_tile(qt_lds_read_window);
             block_sync_lds();
 
-            const auto ds_gemm = cast_tile<GemmDataType>(ds_out);
+            // Keep dS in FP32 until the individual products are packed.
+            [[maybe_unused]] bool overflow = false;
+            const auto ds_gemm = [&]() {
+                if constexpr(kStableFp16)
+                {
+                    // Dump logical dS and its transpose, not the scaled first
+                    // magnitude band consumed by the production MMACs.
+                    if(debug_dump_mode == 2 || debug_dump_mode == 17)
+                        return cast_tile<GemmDataType, false>(ds_out);
+                    tile_elementwise_inout([](auto& x) { x *= kGradScale; }, ds_out);
+                    return tile_elementwise_in([&](const auto& x) {
+                        return type_convert<GemmDataType>(Grad::pack(x, overflow));
+                    }, ds_out);
+                }
+                else
+                    return cast_tile<GemmDataType, !kIsGroupMode>(ds_out);
+            }();
 
             if(debug_dump_mode == 2)
             {
@@ -1165,38 +1477,83 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
                 }
             });
             move_tile_window(ds_lds_read_window, {0, -kN0});
-            if constexpr(FmhaDropout::IsDropout && std::is_same_v<GemmDataType, bf16_t>)
-            {
-                // Accumulate the residual discarded when dS is rounded to BF16.
-                const auto ds_residual = tile_elementwise_in(
-                    [](const auto& full, const auto& rounded) {
-                        return type_convert<GemmDataType>(full - type_convert<float>(rounded));
-                    }, ds_out, ds_gemm);
+            // Use the same LDS transpose for residuals and larger dS values.
+            [[maybe_unused]] auto accumulate_extra = [&](const auto& extra) {
                 block_sync_lds();
-                store_tile(ds_lds_window, ds_residual);
+                store_tile(ds_lds_window, extra);
                 block_sync_lds();
-                const auto dst_residual = load_tile(dst_lds_read_window);
-                gemm_3(dk_acc, dst_residual, qt_reg_tensor);
+                const auto dst_extra = load_tile(dst_lds_read_window);
+                gemm_3(dk_acc, dst_extra, qt_reg_tensor);
                 static_for<0, k4_loops, 1>{}([&](auto i_k4) {
-                    const auto ds_residual_slice = load_tile(ds_lds_read_window);
+                    const auto ds_slice = load_tile(ds_lds_read_window);
                     move_tile_window(ds_lds_read_window, {0, kK4});
-                    const auto kt_residual_slice = get_slice_tile(
+                    const auto kt_slice = get_slice_tile(
                         kt_reg_tensor, sequence<0, i_k4 * kK4>{},
                         sequence<kQKHeaddim, (i_k4 + 1) * kK4>{});
-                    gemm_4(dq_acc, ds_residual_slice, kt_residual_slice);
+                    gemm_4(dq_acc, ds_slice, kt_slice);
                 });
                 move_tile_window(ds_lds_read_window, {0, -kN0});
-            }
-            // QGrad Scale
-            if constexpr(FmhaDropout::IsDropout)
+            };
+            if constexpr(kStableHalf || (FmhaDropout::IsDropout && std::is_same_v<GemmDataType, bf16_t>))
             {
-                tile_elementwise_inout([&scale_rp_undrop](auto& x) { x = x * scale_rp_undrop; },
-                                       dq_acc);
+                const auto ds_residual = tile_elementwise_in(
+                    [](const auto& full, const auto& rounded) {
+                        if constexpr(kStableFp16)
+                            if(__builtin_fabsf(full) > 65504.f)
+                                return type_convert<GemmDataType>(0.f);
+                        return type_convert<GemmDataType>(full - type_convert<float>(rounded));
+                    }, ds_out, ds_gemm);
+                accumulate_extra(ds_residual);
             }
-            else
+            if constexpr(kStableFp16)
             {
-                tile_elementwise_inout([&raw_scale](auto& x) { x = x * raw_scale; }, dq_acc);
+                // The D=128 kernel occupies all 64 KiB of LDS. Reuse the
+                // retired Q transpose buffer for the block vote instead of
+                // allocating the additional scratch used by __syncthreads_or.
+                auto needs_extra = [&](bool large) {
+                    constexpr int waves = kBlockSize / 64;
+                    static_assert(kBlockSize % 64 == 0);
+                    auto* flags = static_cast<unsigned int*>(smem_ptr);
+                    const bool any = __ballot(large) != 0;
+                    if(threadIdx.x % 64 == 0)
+                        flags[threadIdx.x / 64] = any;
+                    block_sync_lds();
+                    unsigned int result = 0;
+#pragma unroll
+                    for(int i = 0; i < waves; ++i)
+                        result |= flags[i];
+                    block_sync_lds();
+                    return result != 0;
+                };
+                float divisor = Grad::step;
+#pragma unroll 1
+                for(int pass = 0; pass < 2 && needs_extra(overflow); ++pass)
+                {
+                    overflow = false;
+                    const auto extra = tile_elementwise_in([&](const auto& x) {
+                        return type_convert<GemmDataType>(Grad::next(x, divisor, overflow));
+                    }, ds_out);
+                    // Rescale in FP32 so all partials have the same units.
+                    auto rescale = [&](float factor) {
+                        tile_elementwise_inout([factor](auto& x) { x *= factor; }, dk_acc);
+                        tile_elementwise_inout([factor](auto& x) { x *= factor; }, dq_acc);
+                    };
+                    rescale(1.f / divisor);
+                    accumulate_extra(extra);
+                    // Each magnitude band is a separate FP16 conversion. Keep
+                    // its residual in the same units until both products finish.
+                    const auto residual = tile_elementwise_in(
+                        [&](const auto& full, const auto& rounded) {
+                            bool unused = false;
+                            const float band = Grad::next(full, divisor, unused);
+                            return type_convert<GemmDataType>(band - type_convert<float>(rounded));
+                        }, ds_out, extra);
+                    accumulate_extra(residual);
+                    rescale(divisor);
+                    divisor *= Grad::step;
+                }
             }
+            tile_elementwise_inout([qk_post_scale](auto& x) { x *= qk_post_scale; }, dq_acc);
             if(debug_dump_mode == 20)
             {
                 auto debug_dump_dq_dram_window =
@@ -1239,16 +1596,14 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
             seqlen_q_step += kM0;
         }
 
-        // Results Scale
+        tile_elementwise_inout([qk_post_scale](auto& x) { x *= qk_post_scale; }, dk_acc);
         if constexpr(FmhaDropout::IsDropout)
         {
-            tile_elementwise_inout([&scale_rp_undrop](auto& x) { x = x * scale_rp_undrop; },
-                                   dk_acc);
-            tile_elementwise_inout([&rp_undrop](auto& x) { x = x * rp_undrop; }, dv_acc);
+            tile_elementwise_inout([&rp_undrop](auto& x) { x *= rp_undrop / kWeightScale; }, dv_acc);
         }
-        else
+        else if constexpr(kStableFp16)
         {
-            tile_elementwise_inout([&raw_scale](auto& x) { x = x * raw_scale; }, dk_acc);
+            tile_elementwise_inout([](auto& x) { x *= 1.f / kWeightScale; }, dv_acc);
         }
 
         if(debug_dump_mode == 18)
@@ -1287,7 +1642,7 @@ struct BlockFmhaBwdDQDKDVPipelineKRKTRVR
         }
         // [HCU移植] dk_acc/dv_acc 通过 MakeCOutputBlockTile 转为 output-layout 后返回。
         // dQ 已在主循环中直接 store/update_tile 到 DRAM（需要 split-accumulate，不在这里返回）。
-        // dK/dV 这里返回给 caller（在 fmha_bwd_kernel.hpp 中 scale 后最终写回）。
+        // dK/dV 已缩放，交给 fmha_bwd_kernel.hpp 写回。
         return make_tuple(gemm_3.MakeCOutputBlockTile(dk_acc),
                           gemm_1.MakeCOutputBlockTile(dv_acc));
     }

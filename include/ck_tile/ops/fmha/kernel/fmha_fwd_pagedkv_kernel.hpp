@@ -921,7 +921,7 @@ struct FmhaFwdPagedKVKernel
         index_t kv_l2p_offset          = 0;
         const float sink_value =
             kargs.sink_ptr != nullptr
-                ? (*(static_cast<const float*>(kargs.sink_ptr) + i_nhead)) / kargs.scale_s
+                ? static_cast<const float*>(kargs.sink_ptr)[i_nhead]
                 : -numeric<float>::infinity();
 
         if constexpr(kIsGroupMode)

@@ -98,6 +98,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         prog="generate",
         description="gen API for CK fmha kernel",
+        formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
         "--targets",
@@ -148,22 +149,24 @@ if __name__ == "__main__":
         help="codegen receipt. 0: generate only 8xhdim coverage\n"
         + "  1: generate more instance to cover all hdim\n"
         + "  2: Only generate instance for Flash attention integration\n"
-        + "  4: Only generate instance for PyTorch integration\n"
-        + "  100-199: Only generate instance for Aiter(mha_fwd) integration\n"
-        + "  200-299: Only generate instance for Aiter(mha_varlen_fwd) integration\n"
-        + "  300-399: Only generate instance for Aiter(mha_bwd) integration\n"
-        + "  400-499: Only generate instance for Aiter(mha_varlen_bwd) integration\n"
-        + "  600-699: Only generate instance for aiter::mha_fwd && aiter::mha_fwd_splitkv && aiter::mha_bwd C++ api integration\n"
+        + "  3: HCU CMake default (FP16/BF16)\n"
+        + "  4: PyTorch integration\n"
+        + "  100: Aiter mha_fwd\n"
+        + "  200: Aiter mha_varlen_fwd\n"
+        + "  300: Aiter mha_bwd\n"
+        + "  400: Aiter mha_varlen_bwd\n"
+        + "  600: Aiter C++ mha_fwd, mha_fwd_splitkv and mha_bwd\n"
         + "  700: Only generate instance for TransformerEngine integration (fwd + bwd, fp16/bf16 only,\n"
-        + "        invariants: row vlayout, has_lse, no skip/sink/logits/qscale)",
+        + "        invariants: row vlayout, has_lse, no skip/sink/logits/qscale)\n"
+        + "  800: FP32; 801: minimal FP32 subset; 802: FP32 plus receipt 3\n"
+        + "  810: TF32; 812: FP32 and TF32 (gfx936/gfx938)",
     )
 
     parser.add_argument(
         "--optdim",
         default="-1",
         required=False,
-        help="only optimize the hdim in the list. separated by comma. -1 is the default choice"
-        + "eg. --optdim=32,64,128,256",
+        help="head dimensions to optimize, e.g. --optdim=32,64,128,256 (default: -1)",
     )
 
     args = parser.parse_args()

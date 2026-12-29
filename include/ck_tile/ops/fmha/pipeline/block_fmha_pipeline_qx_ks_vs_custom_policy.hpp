@@ -46,7 +46,10 @@ struct BlockFmhaPipelineQXCustomPolicy</* QLoadOnce = */ true>
         using BlockGemm       = remove_cvref_t<decltype(GetQKBlockGemm<Problem>())>;
         constexpr auto config = BlockGemm::Policy::template GetWarpGemmMWarpNWarp<Problem>();
         using WG              = remove_cvref_t<decltype(config.template at<0>())>;
-        return WG::kK / WG::WarpGemmAttribute::Impl::kABKLane;
+        // One raw global load is at most 16 bytes, even when an MMAC operand
+        // spans eight floats per lane.
+        constexpr index_t elements = WG::kK / WG::WarpGemmAttribute::Impl::kABKLane;
+        return min(elements, static_cast<index_t>(16 / sizeof(typename Problem::QDataType)));
     }
 
     template <typename Problem, typename BlockGemm>
@@ -111,7 +114,16 @@ struct BlockFmhaPipelineQXCustomPolicy</* QLoadOnce = */ true>
             constexpr index_t WarpGemmN = WarpTile::at(number<1>{});
             constexpr index_t WarpGemmK = WarpTile::at(number<2>{});
 
-            if constexpr((std::is_same_v<typename Problem::QDataType, half_t> &&
+            if constexpr(std::is_same_v<typename Problem::QDataType, float> &&
+                         std::is_same_v<typename Problem::KDataType, float>)
+            {
+                static_assert(std::is_same_v<typename Problem::SaccDataType, float>);
+                static_assert(WarpGemmM == 16 && WarpGemmN == 64 && WarpGemmK == 32);
+                // Keep the raw C layout consumed by the row reductions and P bridge.
+                return WarpGemmImpl<WarpGemmAttributeMmacIterateKCRaw<
+                    WarpGemmAttributeMmacF32<Problem::Traits::kUseTF32>, 1, 4, 1, 1, 4>>{};
+            }
+            else if constexpr((std::is_same_v<typename Problem::QDataType, half_t> &&
                           std::is_same_v<typename Problem::KDataType, half_t>) ||
                          (std::is_same_v<typename Problem::QDataType, bf16_t> &&
                           std::is_same_v<typename Problem::KDataType, bf16_t>))
@@ -991,6 +1003,14 @@ struct BlockFmhaPipelineQXKSVSCustomPolicy : BlockFmhaPipelineQXCustomPolicy<QLo
             }
             // [HCU移植] PV GEMM 选择 warp gemm：上游用 MFMA dispatcher，HCU 改为 MMAC 16x32x64
             // TransC（转置 C）。gfx938/gfx946 用 _TRANSC_GFX938(lit_lts)，其余 basic 架构用 _FMHA。
+            else if constexpr(std::is_same_v<typename Problem::PDataType, float> &&
+                              std::is_same_v<typename Problem::VDataType, float> &&
+                              std::is_same_v<typename Problem::OaccDataType, float>)
+            {
+                static_assert(WarpGemmM == 16 && WarpGemmN == 32 && WarpGemmK == 32);
+                return WarpGemmImpl<WarpGemmAttributeMmacIterateKCRaw<
+                    WarpGemmAttributeMmacF32<Problem::Traits::kUseTF32>, 1, 2, 1, 1, 4>>{};
+            }
             else if constexpr(std::is_same_v<typename Problem::PDataType, half_t> &&
                               std::is_same_v<typename Problem::VDataType, half_t> &&
                               std::is_same_v<typename Problem::OaccDataType, float>)

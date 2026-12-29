@@ -26,6 +26,16 @@ namespace ck_tile {
 
 struct BlockFmhaBwdPipelineDefaultPolicy
 {
+    // Select the same math mode for QK, P^T dO, dO V^T, dS^T Q and dS K.
+    template <typename Problem, typename A, typename B, typename Tile>
+    using BwdWarpGemm = std::conditional_t<
+        Problem::Traits::kUseTF32,
+        WarpGemmImpl<WarpGemmAttributeMmacIterateK<
+            WarpGemmAttributeMmacImplTF32TF32F32M16N16K8, 1, 1, 1, 1, 2>>,
+        WarpGemmMmacDispatcher<A, B, typename Problem::AccDataType,
+                               Tile::at(number<0>{}), Tile::at(number<1>{}), Tile::at(number<2>{}),
+                               false, 1, 1, 1, 1>>;
+
     // [HCU移植] G0: Q@K^T → S。上游用 WarpGemmMfmaDispatcher，HCU 改为
     // WarpGemmMmacDispatcher（追加 MRepeat=NRepeat=MInterleave=NInterleave=1）。
     // BWD 所有 GEMM 的 warp tile 均为 16x16(K=32或16)，对应 MMAC dispatcher
@@ -44,15 +54,10 @@ struct BlockFmhaBwdPipelineDefaultPolicy
                                            typename Problem::BlockFmhaShape::Gemm0BlockWarps,
                                            typename Problem::BlockFmhaShape::Gemm0WarpTile>>;
 
-        using WarpGemm = WarpGemmMmacDispatcher<
-            typename Problem::QDataType,
-            typename Problem::KDataType,
-            typename Problem::AccDataType,
-            Problem::BlockFmhaShape::Gemm0WarpTile::at(number<0>{}),
-            Problem::BlockFmhaShape::Gemm0WarpTile::at(number<1>{}),
-            Problem::BlockFmhaShape::Gemm0WarpTile::at(number<2>{}),
-            false,
-            1, 1, 1, 1>;
+        using WarpGemm = BwdWarpGemm<Problem,
+                                     typename Problem::QDataType,
+                                     typename Problem::KDataType,
+                                     typename Problem::BlockFmhaShape::Gemm0WarpTile>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::QDataType,
@@ -83,15 +88,10 @@ struct BlockFmhaBwdPipelineDefaultPolicy
                                            typename Problem::BlockFmhaShape::Gemm1BlockWarps,
                                            typename Problem::BlockFmhaShape::Gemm1WarpTile>>;
 
-        using WarpGemm =
-            WarpGemmMmacDispatcher<typename Problem::GemmDataType,
-                                   typename Problem::OGradDataType,
-                                   typename Problem::AccDataType,
-                                   Problem::BlockFmhaShape::Gemm1WarpTile::at(number<0>{}),
-                                   Problem::BlockFmhaShape::Gemm1WarpTile::at(number<1>{}),
-                                   Problem::BlockFmhaShape::Gemm1WarpTile::at(number<2>{}),
-                                   false,
-                                   1, 1, 1, 1>;
+        using WarpGemm = BwdWarpGemm<Problem,
+                                     typename Problem::GemmDataType,
+                                     typename Problem::OGradDataType,
+                                     typename Problem::BlockFmhaShape::Gemm1WarpTile>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::GemmDataType,
@@ -117,15 +117,10 @@ struct BlockFmhaBwdPipelineDefaultPolicy
                                            typename Problem::BlockFmhaShape::Gemm2BlockWarps,
                                            typename Problem::BlockFmhaShape::Gemm2WarpTile>>;
 
-        using WarpGemm = WarpGemmMmacDispatcher<
-            typename Problem::OGradDataType,
-            typename Problem::VDataType,
-            typename Problem::AccDataType,
-            Problem::BlockFmhaShape::Gemm2WarpTile::at(number<0>{}),
-            Problem::BlockFmhaShape::Gemm2WarpTile::at(number<1>{}),
-            Problem::BlockFmhaShape::Gemm2WarpTile::at(number<2>{}),
-            false,
-            1, 1, 1, 1>;
+        using WarpGemm = BwdWarpGemm<Problem,
+                                     typename Problem::OGradDataType,
+                                     typename Problem::VDataType,
+                                     typename Problem::BlockFmhaShape::Gemm2WarpTile>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::OGradDataType,
@@ -154,15 +149,10 @@ struct BlockFmhaBwdPipelineDefaultPolicy
                                            typename Problem::BlockFmhaShape::Gemm3BlockWarps,
                                            typename Problem::BlockFmhaShape::Gemm3WarpTile>>;
 
-        using WarpGemm =
-            WarpGemmMmacDispatcher<typename Problem::GemmDataType,
-                                   typename Problem::QDataType,
-                                   typename Problem::AccDataType,
-                                   Problem::BlockFmhaShape::Gemm3WarpTile::at(number<0>{}),
-                                   Problem::BlockFmhaShape::Gemm3WarpTile::at(number<1>{}),
-                                   Problem::BlockFmhaShape::Gemm3WarpTile::at(number<2>{}),
-                                   false,
-                                   1, 1, 1, 1>;
+        using WarpGemm = BwdWarpGemm<Problem,
+                                     typename Problem::GemmDataType,
+                                     typename Problem::QDataType,
+                                     typename Problem::BlockFmhaShape::Gemm3WarpTile>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::GemmDataType,
@@ -188,15 +178,10 @@ struct BlockFmhaBwdPipelineDefaultPolicy
                                            typename Problem::BlockFmhaShape::Gemm4BlockWarps,
                                            typename Problem::BlockFmhaShape::Gemm4WarpTile>>;
 
-        using WarpGemm =
-            WarpGemmMmacDispatcher<typename Problem::GemmDataType,
-                                   typename Problem::KDataType,
-                                   typename Problem::AccDataType,
-                                   Problem::BlockFmhaShape::Gemm4WarpTile::at(number<0>{}),
-                                   Problem::BlockFmhaShape::Gemm4WarpTile::at(number<1>{}),
-                                   Problem::BlockFmhaShape::Gemm4WarpTile::at(number<2>{}),
-                                   false,
-                                   1, 1, 1, 1>;
+        using WarpGemm = BwdWarpGemm<Problem,
+                                     typename Problem::GemmDataType,
+                                     typename Problem::KDataType,
+                                     typename Problem::BlockFmhaShape::Gemm4WarpTile>;
 
         using BlockGemmPolicy =
             BlockGemmARegBRegCRegV1CustomPolicy<typename Problem::GemmDataType,
@@ -752,10 +737,10 @@ struct BlockFmhaBwdPipelineDefaultPolicy
         constexpr auto K0PerThreadRead  = K0Number / KThreadRead;
 
         constexpr auto kfold = (KPackT * MN0 * 2 > 128) ? 1 : 128 / (KPackT * MN0 * 2);
+        constexpr auto read_permute = max(1, kfold * K0PerThreadWrite / K0PerThreadRead);
         constexpr auto KThreadReadPerm =
-            (kfold * K0PerThreadWrite / K0PerThreadRead) > 1
-                ? KThreadRead / (kfold * K0PerThreadWrite / K0PerThreadRead)
-                : KThreadRead;
+            (kfold * K0PerThreadWrite / K0PerThreadRead) > 1 ? KThreadRead / read_permute
+                                                             : KThreadRead;
 
         // 1<=mnpair<=n0
         constexpr auto mnpair =

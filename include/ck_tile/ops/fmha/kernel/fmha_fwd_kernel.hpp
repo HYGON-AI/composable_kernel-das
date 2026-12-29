@@ -8,6 +8,7 @@
 #include "ck_tile/core.hpp"
 #include "ck_tile/ops/common.hpp"
 #include "ck_tile/ops/fmha/block/block_attention_bias_enum.hpp"
+#include "ck_tile/ops/fmha/block/block_dropout.hpp"
 
 #include <string>
 #include <type_traits>
@@ -53,6 +54,12 @@ struct FmhaFwdKernel
     static constexpr auto BiasEnum          = FmhaPipeline::BiasEnum;
     static constexpr bool kStoreLSE         = FmhaPipeline::kStoreLSE;
     static constexpr bool kHasDropout       = FmhaPipeline::kHasDropout;
+    static constexpr bool kHasSink          = FmhaPipeline::Problem::kHasSink;
+    // Group offsets describe storage. Causal alignment must use the valid
+    // query and key lengths, even when each sample has trailing padding.
+    static constexpr bool kUseLogicalLengths =
+        std::is_same_v<QDataType, float> || std::is_same_v<QDataType, fp16_t> ||
+        std::is_same_v<QDataType, bf16_t>;
     static constexpr bool kDoFp8StaticQuant = FmhaPipeline::Problem::kDoFp8StaticQuant;
     using FmhaMask                 = ck_tile::remove_cvref_t<typename FmhaPipeline::FmhaMask>;
     static constexpr bool kHasMask = FmhaMask::IsMasking;
@@ -94,7 +101,7 @@ struct FmhaFwdKernel
             (kBlockPerCuInput == -1 ? "" : ("o" + _TS_(kBlockPerCu) + "_")) + _SS_(FmhaPipeline::name) + "_" +
             "v" + (std::is_same_v<VLayout, ck_tile::tensor_layout::gemm::RowMajor> ? "r" : "c") + (pn.empty() ? "" : "_" + pn) +
             (BiasEnum == BlockAttentionBiasEnum::NO_BIAS ? _SS_("") : (_SS_("_") + BlockAttentionBiasEnumToStr<BiasEnum>::name)) +
-            (kHasMask ? "_" + _SS_(FmhaMask::name) : "") + (kStoreLSE ? "_lse" : "" ) + (kHasDropout ? "_dropout" : "" ) + (kDoFp8StaticQuant ? "_squant" : "" );
+            (kHasMask ? "_" + _SS_(FmhaMask::name) : "") + (kStoreLSE ? "_lse" : "" ) + (kHasDropout ? "_dropout" : "" ) + (kHasSink ? "_sink" : "") + (kDoFp8StaticQuant ? "_squant" : "" );
         #undef _SS_
         #undef _TS_
         // clang-format on
@@ -196,8 +203,7 @@ struct FmhaFwdKernel
         void init_dropout(float p_drop, uint64_t seed, uint64_t offset)
         {
             float p_undrop = 1.0 - p_drop;
-            p_undrop_in_uint8_t =
-                uint8_t(std::floor(p_undrop * std::numeric_limits<uint8_t>::max()));
+            threshold = DropoutThreshold::make(p_undrop);
             rp_undrop = 1.0 / p_undrop;
 
             this->drop_seed.val                 = seed;
@@ -208,8 +214,7 @@ struct FmhaFwdKernel
         void init_dropout(float p_drop, const uint64_t* seed_ptr, const uint64_t* offset_ptr)
         {
             float p_undrop = 1.0 - p_drop;
-            p_undrop_in_uint8_t =
-                uint8_t(std::floor(p_undrop * std::numeric_limits<uint8_t>::max()));
+            threshold = DropoutThreshold::make(p_undrop);
             rp_undrop = 1.0 / p_undrop;
 
             this->drop_seed.ptr                 = seed_ptr;
@@ -218,7 +223,7 @@ struct FmhaFwdKernel
         }
 
         float rp_undrop             = 1;
-        uint8_t p_undrop_in_uint8_t = std::numeric_limits<uint8_t>::max();
+        DropoutThreshold threshold{};
         bool is_store_randval       = false;
         void* rand_val_ptr          = nullptr;
 
@@ -231,6 +236,19 @@ struct FmhaFwdKernel
         ck_tile::index_t batch_stride_randval = 0;
     };
 
+    struct FmhaFwdSinkKargs
+    {
+        const float* sink_ptr        = nullptr;
+        ck_tile::index_t sink_size   = 0;
+    };
+
+    struct FmhaFwdLogicalLengths
+    {
+        const int32_t* seqlen_q_ptr    = nullptr;
+        const int32_t* cu_seqlen_q_ptr = nullptr;
+        const int32_t* cu_seqlen_k_ptr = nullptr;
+    };
+
     struct FmhaFwdBatchModeKargs
         : FmhaFwdCommonKargs,
           std::conditional_t<BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS,
@@ -241,7 +259,9 @@ struct FmhaFwdKernel
           std::conditional_t<kHasMask, FmhaFwdMaskKargs, FmhaFwdEmptyKargs<1>>,
           std::conditional_t<kStoreLSE, FmhaFwdCommonLSEKargs, FmhaFwdEmptyKargs<2>>,
           std::conditional_t<kDoFp8StaticQuant, FmhaFwdFp8StaticQuantKargs, FmhaFwdEmptyKargs<3>>,
-          std::conditional_t<kHasDropout, FmhaFwdBatchModeDropoutKargs, FmhaFwdEmptyKargs<4>>
+          std::conditional_t<kHasDropout, FmhaFwdBatchModeDropoutKargs, FmhaFwdEmptyKargs<4>>,
+          std::conditional_t<kHasSink, FmhaFwdSinkKargs, FmhaFwdEmptyKargs<5>>,
+          std::conditional_t<kUseLogicalLengths, FmhaFwdLogicalLengths, FmhaFwdEmptyKargs<6>>
     {
         ck_tile::index_t batch_stride_q;
         ck_tile::index_t batch_stride_k;
@@ -259,7 +279,9 @@ struct FmhaFwdKernel
           std::conditional_t<kHasMask, FmhaFwdMaskKargs, FmhaFwdEmptyKargs<1>>,
           std::conditional_t<kStoreLSE, FmhaFwdCommonLSEKargs, FmhaFwdEmptyKargs<2>>,
           std::conditional_t<kDoFp8StaticQuant, FmhaFwdFp8StaticQuantKargs, FmhaFwdEmptyKargs<3>>,
-          std::conditional_t<kHasDropout, FmhaFwdCommonDropoutKargs, FmhaFwdEmptyKargs<4>>
+          std::conditional_t<kHasDropout, FmhaFwdCommonDropoutKargs, FmhaFwdEmptyKargs<4>>,
+          std::conditional_t<kHasSink, FmhaFwdSinkKargs, FmhaFwdEmptyKargs<5>>,
+          std::conditional_t<kUseLogicalLengths, FmhaFwdLogicalLengths, FmhaFwdEmptyKargs<6>>
     {
         const int32_t* seqstart_q_ptr;
         const int32_t* seqstart_k_ptr;
@@ -342,6 +364,8 @@ struct FmhaFwdKernel
                     {},               // placeholder for lse
                     {},               // placeholder for fp8_static_quant args
                     {},               // placeholder for dropout
+                    {},               // placeholder for sink
+                    {},               // placeholder for logical lengths
                     batch_stride_q,
                     batch_stride_k,
                     batch_stride_v,
@@ -469,6 +493,8 @@ struct FmhaFwdKernel
                     {},               // placeholder for lse
                     {},               // placeholder for fp8_static_quant args
                     {},               // placeholder for dropout
+                    {},               // placeholder for sink
+                    {},               // placeholder for logical lengths
                     reinterpret_cast<const int32_t*>(seqstart_q_ptr),
                     reinterpret_cast<const int32_t*>(seqstart_k_ptr),
                     reinterpret_cast<const int32_t*>(seqlen_k_ptr)};
@@ -725,7 +751,9 @@ struct FmhaFwdKernel
             }
             if constexpr(BiasEnum == BlockAttentionBiasEnum::ELEMENTWISE_BIAS)
             {
-                batch_offset_bias = query_start * kargs.stride_bias + key_start;
+                // FP32 group bias stores one local KV row per physical query.
+                batch_offset_bias = query_start * kargs.stride_bias +
+                                    (std::is_same_v<QDataType, float> ? 0 : key_start);
             }
             if constexpr(kStoreLSE)
             {
@@ -740,12 +768,10 @@ struct FmhaFwdKernel
             // get real # queries & # keys under group mode
             const auto adjusted_seqstart_q_ptr = kargs.seqstart_q_ptr + i_batch;
             kargs.seqlen_q = adjusted_seqstart_q_ptr[1] - adjusted_seqstart_q_ptr[0];
-
-            // # of required blocks is different in each groups, terminate unnecessary blocks
-            // earlier
-            if(kargs.seqlen_q <= i_m0)
+            if constexpr(kUseLogicalLengths)
             {
-                return;
+                if(kargs.seqlen_q_ptr)
+                    kargs.seqlen_q = kargs.seqlen_q_ptr[i_batch];
             }
 
             if(kargs.seqlen_k_ptr != nullptr)
@@ -780,6 +806,20 @@ struct FmhaFwdKernel
         }
 
         // for simplicity, batch stride we just modify the pointer
+        // Physical storage offsets are independent of each sequence's valid extent.
+        if constexpr(kUseLogicalLengths)
+        {
+            if(kargs.cu_seqlen_q_ptr)
+                kargs.seqlen_q = kargs.cu_seqlen_q_ptr[i_batch + 1] - kargs.cu_seqlen_q_ptr[i_batch];
+            if(kargs.cu_seqlen_k_ptr)
+                kargs.seqlen_k = kargs.cu_seqlen_k_ptr[i_batch + 1] - kargs.cu_seqlen_k_ptr[i_batch];
+        }
+        if constexpr(kUseLogicalLengths || kIsGroupMode)
+        {
+            if(kargs.seqlen_q <= i_m0)
+                return;
+        }
+
         const QDataType* q_ptr = reinterpret_cast<const QDataType*>(kargs.q_ptr) +
                                  static_cast<long_index_t>(i_nhead) * kargs.nhead_stride_q +
                                  batch_offset_q;
@@ -959,7 +999,7 @@ struct FmhaFwdKernel
                                     kargs.is_drop_seed_offset_from_host ? kargs.drop_offset.val
                                                                         : *kargs.drop_offset.ptr,
                                     kargs.rp_undrop,
-                                    kargs.p_undrop_in_uint8_t,
+                                    kargs.threshold,
                                     kargs.is_store_randval};
             }
             else
@@ -1002,12 +1042,19 @@ struct FmhaFwdKernel
 
         FmhaMask mask = [&]() {
             if constexpr(kHasMask)
+            {
+                // Match upstream device alignment for generic windows as well as t:/b:.
+                index_t sink_size = 0;
+                if constexpr(kHasSink)
+                    sink_size = kargs.sink_size;
                 return ck_tile::make_generic_attention_mask_from_lr_window<FmhaMask>(
                     kargs.window_size_left,
                     kargs.window_size_right,
+                    sink_size,
                     kargs.seqlen_q,
                     kargs.seqlen_k,
                     kargs.mask_type == GenericAttentionMaskEnum::MASK_FROM_TOP_LEFT);
+            }
             else
                 return FmhaMask{kargs.seqlen_q, kargs.seqlen_k};
         }();
@@ -1070,17 +1117,25 @@ struct FmhaFwdKernel
             }
             else
             {
-                return FmhaPipeline{}(q_dram_window,
-                                      k_dram_window,
-                                      v_dram_window,
-                                      bias_dram_window,
-                                      randval_dram_window,
-                                      lse_dram_window,
-                                      mask,
-                                      position_encoding,
-                                      kargs.scale_s,
-                                      smem_ptr,
-                                      dropout);
+                auto run = [&](auto... sink) {
+                    return FmhaPipeline{}(q_dram_window,
+                                          k_dram_window,
+                                          v_dram_window,
+                                          bias_dram_window,
+                                          randval_dram_window,
+                                          lse_dram_window,
+                                          mask,
+                                          position_encoding,
+                                          kargs.scale_s,
+                                          smem_ptr,
+                                          dropout,
+                                          sink...);
+                };
+                if constexpr(kHasSink)
+                    return run(kargs.sink_ptr ? kargs.sink_ptr[i_nhead_copy]
+                                              : -numeric<float>::infinity());
+                else
+                    return run();
             }
         }();
 

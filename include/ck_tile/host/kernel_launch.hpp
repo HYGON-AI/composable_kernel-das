@@ -35,6 +35,15 @@ __launch_bounds__(MaxThreadPerBlock, MinBlockPerCu)
     Kernel{}(args...);
 }
 
+template <typename Arch, int MaxThreadPerBlock, int MinBlockPerCu, typename Kernel, typename... Args>
+#if CK_TILE_USE_LAUNCH_BOUNDS
+__launch_bounds__(MaxThreadPerBlock, MinBlockPerCu)
+#endif
+    __global__ void kentry(Args... args)
+{
+    Kernel{}(args...);
+}
+
 //
 // return a anonymous functor(lambda) to be called later
 // the KernelImpl should be a class without non-static data member, or let's say
@@ -44,6 +53,7 @@ __launch_bounds__(MaxThreadPerBlock, MinBlockPerCu)
 //
 template <int MaxThreadPerBlock = CK_TILE_MAX_THREAD_PER_BLOCK,
           int MinBlockPerCu     = CK_TILE_MIN_BLOCK_PER_CU,
+          typename Arch        = void,
           typename KernelImpl,
           typename... Args>
 CK_TILE_HOST auto
@@ -61,8 +71,12 @@ make_kernel(KernelImpl /*f*/, dim3 grid_dim, dim3 block_dim, std::size_t lds_byt
             return MaxThreadPerBlock;
     }();
     constexpr int actual_min_blocks = uses_upstream_api ? MaxThreadPerBlock : MinBlockPerCu;
-    const auto kernel =
-        kentry<actual_max_threads, actual_min_blocks, KernelImpl, Args...>;
+    const auto kernel = []() {
+        if constexpr(std::is_void_v<Arch>)
+            return kentry<actual_max_threads, actual_min_blocks, KernelImpl, Args...>;
+        else
+            return kentry<Arch, actual_max_threads, actual_min_blocks, KernelImpl, Args...>;
+    }();
 
     return [=](const stream_config& s) {
         kernel<<<grid_dim, block_dim, lds_byte, s.stream_id_>>>(args...);

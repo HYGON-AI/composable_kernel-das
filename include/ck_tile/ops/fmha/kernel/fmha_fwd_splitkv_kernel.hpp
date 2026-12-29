@@ -625,7 +625,7 @@ struct FmhaFwdSplitKVKernel
             0; // logical-to-physical offset of seqlen_k coordinate. only used for paged-kvcache
         const float sink_value =
             kargs.sink_ptr != nullptr
-                ? (*(static_cast<const float*>(kargs.sink_ptr) + i_nhead)) / kargs.scale_s
+                ? static_cast<const float*>(kargs.sink_ptr)[i_nhead]
                 : -numeric<float>::infinity();
 
         if constexpr(kIsGroupMode)

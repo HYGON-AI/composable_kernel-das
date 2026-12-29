@@ -20,9 +20,12 @@ template <bool kPadSeqLenQ_ /* padding for seqlen_q */,
           bool kStoreLSE_,
           bool kHasDropout_,
           bool kDoFp8StaticQuant_,
-          index_t kBlockPerCu_ = -1 /* overwrite occupancy if not -1 */>
+          index_t kBlockPerCu_ = -1, /* overwrite occupancy if not -1 */
+          bool kHasSink_        = false,
+          bool kUseTF32_ = false>
 struct TileFmhaTraits
 {
+    static constexpr bool kUseTF32          = kUseTF32_;
     static constexpr bool kPadSeqLenQ       = kPadSeqLenQ_;
     static constexpr bool kPadSeqLenK       = kPadSeqLenK_;
     static constexpr bool kPadHeadDimQ      = kPadHeadDimQ_;
@@ -33,6 +36,7 @@ struct TileFmhaTraits
     static constexpr bool kHasDropout       = kHasDropout_;
     static constexpr bool kDoFp8StaticQuant = kDoFp8StaticQuant_;
     static constexpr index_t kBlockPerCu    = kBlockPerCu_;
+    static constexpr bool kHasSink          = kHasSink_;
 };
 
 template <bool kPadSeqLenQ_ /* padding for seqlen_q */,
@@ -139,9 +143,11 @@ template <index_t kPadHeadDimQ_,
           index_t kPadHeadDimV_,
           BlockAttentionBiasEnum BiasEnum_,
           bool kHasBiasGrad_,
-          index_t kBlockPerCu_ = -1 /* overwrite occupancy if not -1 */>
+          index_t kBlockPerCu_ = -1 /* overwrite occupancy if not -1 */,
+          bool kUseTF32_ = false>
 struct TileFmhaBwdTraits
 {
+    static constexpr bool kUseTF32          = kUseTF32_;
     static constexpr bool kPadSeqLenQ       = true;
     static constexpr bool kPadSeqLenK       = true;
     static constexpr bool kPadHeadDimQ      = (kPadHeadDimQ_ > 0);
