@@ -24,8 +24,7 @@ CK_TILE_DEVICE void gdn_output_tiled_two_rows(
     constexpr ck_tile::index_t kScoreStride =
         kChunkSize + Problem::Config::kScorePadding;
     constexpr ck_tile::index_t kLdsPadding = Problem::Config::kLdsPadding;
-    static_assert(GroupSize == 2 || GroupSize == 4 || GroupSize == 3 ||
-                  (GroupSize == 1 && Problem::kTwoRows));
+    static_assert(Problem::kUseTwoRows);
     static_assert(kValueTile == 32);
     static_assert((kValueDim / kValueTile) % kValueSplit == 0);
 
@@ -40,9 +39,8 @@ CK_TILE_DEVICE void gdn_output_tiled_two_rows(
     // Adjacent linear workgroups otherwise walk chunks at a fixed q-head;
     // the 2-MiB H chunk stride repeatedly targets the same low cache-set bits.
     // Rotate the q head by chunk for every group size; a modulo (rather than a
-    // power-of-two mask) keeps any head count valid. blockIdx.y enumerates
-    // either q heads (GroupSize >= 2) or value heads (GroupSize == 1), and
-    // both layouts span exactly num_qk_heads distinct q heads.
+    // power-of-two mask) keeps any head count valid. The group axis spans
+    // num_value_heads / GroupSize entries in either grid layout.
     const ck_tile::index_t qh =
         (physical_qh + global_chunk) % args.num_qk_heads;
     const ck_tile::index_t vh_base =
