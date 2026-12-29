@@ -39,7 +39,8 @@ template <typename DataType_,
           ck_tile::index_t ValueSplit_ = 1,
           bool PreshuffledH_ = false,
           bool TwoRows_ = false,
-          bool PairedEpilogue_ = false>
+          bool PairedEpilogue_ = false,
+          bool HeadFirst_ = false>
 struct GdnOutputFwdProblem
 {
     using Config   = GdnOutputFwdConfig;
@@ -51,14 +52,20 @@ struct GdnOutputFwdProblem
     static constexpr bool kPreshuffledH = PreshuffledH_;
     static constexpr bool kTwoRows = TwoRows_;
     static constexpr bool kPairedEpilogue = PairedEpilogue_;
+    static constexpr bool kUseTwoRows = kGroupSize > 1 || kTwoRows;
+    // Head-first swaps the chunk and value-head group axes. A Q head can
+    // span multiple groups when GroupSize is smaller than the V/Q ratio.
+    static constexpr bool kHeadFirst = HeadFirst_;
     static constexpr ck_tile::index_t kChunkSize = Config::kChunkSize;
     static constexpr ck_tile::index_t kHeadDim   = Config::kHeadDim;
     static constexpr ck_tile::index_t kValueDim  = Config::kValueDim;
     static constexpr ck_tile::index_t kRowTile   = Config::kRowTile;
-    static constexpr ck_tile::index_t kValueTile =
-        kTwoRows ? 32 : (kGroupSize == 1 ? 64 : 32);
+    static constexpr ck_tile::index_t kValueTile = kUseTwoRows ? 32 : 64;
     static constexpr ck_tile::index_t kBlockSize = Config::kBlockSize;
 
+    static_assert(kGroupSize >= 1 && kGroupSize <= 4, "Unsupported value-head group size");
+    static_assert(!kHeadFirst || kUseTwoRows,
+                  "Head-first grids require the two-row output pipeline");
     static_assert(kValueSplit == 1 || kValueSplit == 2,
                   "fwd_output supports one or two value-dimension grid splits");
     static_assert(kGroupSize == 4 || kGroupSize == 1 || kValueSplit == 1,

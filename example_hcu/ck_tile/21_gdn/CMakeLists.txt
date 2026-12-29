@@ -10,7 +10,9 @@ target_sources(tile_example_gdn_prefill PRIVATE
   prefill/gdn_state_instance.cpp
   prefill/gdn_output_instance.cpp)
 
-target_compile_options(tile_example_gdn_prefill PRIVATE
+add_example_executable(tile_example_gdn_output_grid test_gdn_output_grid.cpp)
+
+set(gdn_prefill_options
   -O3
   -DNDEBUG
   -Wno-shadow
@@ -25,6 +27,8 @@ target_compile_options(tile_example_gdn_prefill PRIVATE
   -Wno-error=undefined-reinterpret-cast
   -Wno-pass-failed
   "SHELL:-mllvm -enable-num-vgprs-768=true")
+target_compile_options(tile_example_gdn_prefill PRIVATE ${gdn_prefill_options})
+target_compile_options(tile_example_gdn_output_grid PRIVATE ${gdn_prefill_options})
 
 add_example_executable(tile_example_gdn_decode gdn_decode.cpp)
 target_sources(tile_example_gdn_decode PRIVATE

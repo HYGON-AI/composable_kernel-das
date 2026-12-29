@@ -223,6 +223,9 @@ void launch_output_impl(const PrefillArguments& args, hipStream_t stream)
                    dim3(num_chunks, args.h_v, 2));
         return;
     }
+    const auto launch_tiled = [&](auto kernel) {
+        launch(kernel, decltype(kernel)::GridSize(kargs));
+    };
     // Pair row epilogues only in the measured small-head range. BF16 long
     // sequences keep the previous schedule; its register timing is better.
     const bool pair_rows = !args.is_varlen && args.num_sequences == 1 &&
@@ -233,11 +236,9 @@ void launch_output_impl(const PrefillArguments& args, hipStream_t stream)
         if(args.t <= 2048)
         {
             if(preshuffled_h)
-                launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, true, true, true>{},
-                       dim3(num_chunks, args.h_v, 1));
+                launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, true, true, true>{});
             else
-                launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, false, true, true>{},
-                       dim3(num_chunks, args.h_v, 1));
+                launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, false, true, true>{});
         }
         else
         {
@@ -245,18 +246,14 @@ void launch_output_impl(const PrefillArguments& args, hipStream_t stream)
             if(split == 2)
             {
                 if(preshuffled_h)
-                    launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 2, true, false, true>{},
-                           dim3(num_chunks, args.h_qk, 2));
+                    launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 2, true, false, true>{});
                 else
-                    launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 2, false, false, true>{},
-                           dim3(num_chunks, args.h_qk, 2));
+                    launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 2, false, false, true>{});
             }
             else if(preshuffled_h)
-                launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 1, true, false, true>{},
-                       dim3(num_chunks, args.h_qk, 1));
+                launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 1, true, false, true>{});
             else
-                launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 1, false, false, true>{},
-                       dim3(num_chunks, args.h_qk, 1));
+                launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 1, false, false, true>{});
         }
         return;
     }
@@ -266,50 +263,38 @@ void launch_output_impl(const PrefillArguments& args, hipStream_t stream)
     {
         // Reuse one score tile across both row halves when the head grid
         // already supplies enough parallel work.
-        launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, false, true>{},
-               dim3(num_chunks, args.h_v, 1));
+        launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, false, true>{});
     }
     else if(parallel_vh && args.h_v < 16 && num_chunks * args.h_v <= 64)
     {
-        using Kernel = gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 2>;
-        launch(Kernel{}, dim3(num_chunks * 2, args.h_v, 2));
+        launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 2>{});
     }
     else if(args.t > 256 && args.h_v < 16 &&
             (args.t <= 2048 ||
              (args.is_bf16 && args.t <= 4096 && GroupSize == 4)))
     {
         if(preshuffled_h)
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, true, true>{},
-                   dim3(num_chunks, args.h_v, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, true, true>{});
         else
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, false, true>{},
-                   dim3(num_chunks, args.h_v, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, false, true>{});
     }
     else if(parallel_vh)
     {
-        using Kernel = gdn::GdnOutputTiledMmacFwdKernel<DataType, 1>;
-        launch(Kernel{},
-               dim3(num_chunks * (Kernel::kChunkSize / Kernel::kRowTile),
-                    args.h_v,
-                    1));
+        launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1>{});
     }
     else if constexpr(GroupSize == 1)
     {
         if(preshuffled_h)
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, true, true>{},
-                   dim3(num_chunks, args.h_qk, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, true, true>{});
         else
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, false, true>{},
-                   dim3(num_chunks, args.h_qk, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 1, 1, false, true>{});
     }
     else if constexpr(GroupSize == 2)
     {
         if(preshuffled_h)
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 2, 1, true>{},
-                   dim3(num_chunks, args.h_qk, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 2, 1, true>{});
         else
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 2, 1, false>{},
-                   dim3(num_chunks, args.h_qk, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 2, 1, false>{});
     }
     else if constexpr(GroupSize == 4)
     {
@@ -318,18 +303,14 @@ void launch_output_impl(const PrefillArguments& args, hipStream_t stream)
         if(value_split == 2)
         {
             if(preshuffled_h)
-                launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 2, true>{},
-                       dim3(num_chunks, args.h_qk, 2));
+                launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 2, true>{});
             else
-                launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 2>{},
-                       dim3(num_chunks, args.h_qk, 2));
+                launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 2>{});
         }
         else if(preshuffled_h)
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 1, true>{},
-                   dim3(num_chunks, args.h_qk, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 1, true>{});
         else
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 1>{},
-                   dim3(num_chunks, args.h_qk, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, 4, 1>{});
     }
     else
     {
@@ -337,11 +318,9 @@ void launch_output_impl(const PrefillArguments& args, hipStream_t stream)
         // head in a single CTA. ValueSplit stays 1: the problem rejects a
         // value-dimension split for GroupSize != 4.
         if(preshuffled_h)
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, GroupSize, 1, true>{},
-                   dim3(num_chunks, args.h_qk, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, GroupSize, 1, true>{});
         else
-            launch(gdn::GdnOutputTiledMmacFwdKernel<DataType, GroupSize, 1>{},
-                   dim3(num_chunks, args.h_qk, 1));
+            launch_tiled(gdn::GdnOutputTiledMmacFwdKernel<DataType, GroupSize, 1>{});
     }
 }
 

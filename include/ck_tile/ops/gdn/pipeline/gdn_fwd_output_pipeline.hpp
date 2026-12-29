@@ -33,7 +33,7 @@ template <typename Problem>
 CK_TILE_DEVICE void GdnOutputFwdPipeline<Problem>::operator()(Kargs args) const
 {
     constexpr ck_tile::index_t GroupSize = kGroupSize;
-    if constexpr(GroupSize > 1 || kTwoRows)
+    if constexpr(Problem::kUseTwoRows)
     {
         gdn_output_tiled_two_rows<Problem>(args);
     }

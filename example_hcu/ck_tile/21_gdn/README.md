@@ -18,6 +18,12 @@ bash example_hcu/ck_tile/21_gdn/test_gdn_correctness.sh build/bin
 组合、较大输入幅值的中性 gate，以及非法参数拒绝。它校验 output 和
 final state，使用独立 GPU reference，不放宽现有数值容差。
 
+`tile_example_gdn_output_grid` 单独对拍双行 Output 的默认网格和按头优先网格。
+调用 `GdnOutputTiledMmacFwdKernel::GridSize(kargs)` 生成启动网格。双行
+模式下，`HeadFirst=true` 的网格为 `(HV / GroupSize, num_chunks, ValueSplit)`，
+默认模式交换前两维。每个 Q 头对应的 V 头数必须是 `GroupSize` 的整数倍。
+单行模式仅支持默认布局，每个 chunk 沿 X 轴分成两个行块。
+
 ## 目录结构
 
 ```text
@@ -38,6 +44,7 @@ example_hcu/ck_tile/21_gdn/
 ├── benchmark_gdn_cases.sh
 ├── gdn_prefill.cpp                     # Prefill 参数解析、计时与校验入口
 ├── gdn_decode.cpp                      # Decode 参数解析、计时与校验入口
+├── test_gdn_output_grid.cpp            # Output 网格和逐位对拍
 ├── prefill/                            # Prefill 各阶段 launch 与实例
 │   ├── gdn_prefill_launch.hpp
 │   ├── gdn_prefill_launch.cpp
@@ -106,6 +113,10 @@ state。fixed 模式支持多 batch；packed varlen 通过 `seq_endpoints` 隔�
 
 ## 构建
 
+单独构建 gfx936 时，脚本优先使用 `/opt/dtk/bin/aicc`，与 AITER 保持一致。
+未安装 aicc 或指定其他目标时仍使用 hipcc。可设置 `CXX` 显式指定编译器。
+切换编译器时请使用新的 `BUILD_DIR`，避免复用旧的 CMake 缓存。
+
 在仓库根目录执行：
 
 ```bash
@@ -116,14 +127,14 @@ bash example_hcu/ck_tile/21_gdn/build.sh
 
 ```bash
 cmake -S . -B build \
-  -DCMAKE_CXX_COMPILER=/opt/dtk/bin/hipcc \
+  -DCMAKE_CXX_COMPILER=/opt/dtk/bin/aicc \
   -DGPU_TARGETS=gfx936 \
   -DBUILD_DEV=ON \
   -DBUILD_EXAMPLE=ON \
   -DBUILD_TEST=OFF
 
 cmake --build build \
-  --target tile_example_gdn_prefill tile_example_gdn_decode \
+  --target tile_example_gdn_prefill tile_example_gdn_decode tile_example_gdn_output_grid \
   -j 8
 ```
 
@@ -132,6 +143,7 @@ cmake --build build \
 ```text
 build/bin/tile_example_gdn_prefill
 build/bin/tile_example_gdn_decode
+build/bin/tile_example_gdn_output_grid
 ```
 
 ## 运行
